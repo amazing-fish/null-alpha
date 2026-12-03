@@ -8,7 +8,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
+import shutil
 import tarfile
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -83,11 +86,20 @@ def _board_limit_pct(board: str) -> float:
     return 0.10
 
 
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
 def verify_qlib_archive(archive_path: Path, manifest_path: Path) -> dict[str, Any]:
     """Verify a local Qlib archive's byte size and SHA-256 against its release manifest."""
     archive_path = Path(archive_path)
     manifest_path = Path(manifest_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    expected_sha = str(manifest.get("archive_sha256") or "").strip().lower()
+    if not _SHA256_RE.match(expected_sha):
+        raise ValueError(
+            f"Manifest {manifest_path} missing valid 'archive_sha256' (expected 'sha256:<64-hex>')"
+        )
 
     actual_size = archive_path.stat().st_size
     expected_size = manifest.get("archive_size_bytes")
@@ -101,8 +113,7 @@ def verify_qlib_archive(archive_path: Path, manifest_path: Path) -> dict[str, An
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             hasher.update(chunk)
     actual_sha = f"sha256:{hasher.hexdigest()}"
-    expected_sha = str(manifest.get("archive_sha256", ""))
-    if expected_sha and actual_sha != expected_sha:
+    if actual_sha != expected_sha:
         raise ValueError(
             f"Archive SHA-256 mismatch for {archive_path.name}: expected {expected_sha}, got {actual_sha}"
         )
@@ -116,9 +127,11 @@ def verify_qlib_archive(archive_path: Path, manifest_path: Path) -> dict[str, An
 
 
 def extract_qlib_archive(archive_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a Qlib .tar.gz archive and return the directory containing calendars/ & features/."""
+    """Safely extract a Qlib .tar.gz archive into a clean directory and return its data root."""
     archive_path = Path(archive_path)
     dest_dir = Path(dest_dir)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "r:gz") as tf:
         tf.extractall(dest_dir, filter="data")
@@ -570,19 +583,22 @@ def ingest_qlib_cn_snapshot(
     cfg = config or QlibIngestConfig()
     src = Path(qlib_source)
     archive_info: dict[str, Any] = {}
+    adapter = QlibBinCNAdapter(cfg)
 
     if src.is_file() and src.name.endswith((".tar.gz", ".tgz")):
         if manifest_path is not None:
             archive_info = verify_qlib_archive(src, manifest_path)
-        target_extract = extract_dir or (Path(snapshot_out_dir).parent / f".{Path(snapshot_out_dir).name}_qlib_tmp")
-        qlib_dir = extract_qlib_archive(src, target_extract)
+        if extract_dir is not None:
+            qlib_dir = extract_qlib_archive(src, extract_dir)
+            tables = adapter.load_tables(qlib_dir)
+        else:
+            with tempfile.TemporaryDirectory(prefix="null_alpha_qlib_") as tmp_dir:
+                qlib_dir = extract_qlib_archive(src, Path(tmp_dir))
+                tables = adapter.load_tables(qlib_dir)
     elif src.is_dir():
-        qlib_dir = src
+        tables = adapter.load_tables(src)
     else:
         raise FileNotFoundError(f"Qlib source must be a directory or .tar.gz archive: {src}")
-
-    adapter = QlibBinCNAdapter(cfg)
-    tables = adapter.load_tables(qlib_dir)
 
     trade_dates = sorted(tables.bars_daily["trade_date"].unique().to_list())
     oos_start = cfg.oos_lockbox_start
@@ -598,6 +614,7 @@ def ingest_qlib_cn_snapshot(
         bars_daily=tables.bars_daily,
         adj_factors=tables.adj_factors,
         security_master_pit=tables.security_master_pit,
+        source_kind="qlib_cn",
         oos_lockbox_start=oos_start,
         metadata=metadata,
         overwrite=overwrite,

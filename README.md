@@ -48,10 +48,15 @@ uv pip install --python .venv/bin/python -e ".[dev,reconcile]"
 .venv/bin/null-alpha batch-audit \
   --snapshot ./snapshots/cn_mainboard_real \
   --market cn_a_mainboard \
-  --factors all ./my_factors.py:my_alpha_fn \
+  --factors all \
+  --horizon 5 \
+  --rebalance-freq 5 \
   --profile screening \
-  --no-fail-fast \
   --out-dir ./artifacts/real_mainboard_batch
+
+# Or pass your own Python factor plugin (FactorSpec or callable(view, params) -> DataFrame):
+# .venv/bin/null-alpha audit --snapshot ./snapshots/cn_mainboard_real \
+#   --factor ./my_factors.py:my_alpha_fn --out-json ./artifacts/my_alpha.json --out-html ./artifacts/my_alpha.html
 ```
 
 Pass `--skip-gate3` for fast daily screening, or `--profile strict` for publication-grade auditing.

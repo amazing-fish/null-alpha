@@ -37,8 +37,8 @@ def pv_corr20_factor_fn(view: PITPanelView, params: Mapping[str, Any]) -> pl.Dat
         .rolling_mean(window_size=window, min_samples=min_s)
         .over("asset_id")
         .alias("_mpv"),
-        pl.col("_p").rolling_std(window_size=window, min_samples=min_s).over("asset_id").alias("_sp"),
-        pl.col("_lv").rolling_std(window_size=window, min_samples=min_s).over("asset_id").alias("_sv"),
+        pl.col("_p").rolling_std(window_size=window, min_samples=min_s, ddof=0).over("asset_id").alias("_sp"),
+        pl.col("_lv").rolling_std(window_size=window, min_samples=min_s, ddof=0).over("asset_id").alias("_sv"),
     )
     corr = (pl.col("_mpv") - pl.col("_mp") * pl.col("_mv")) / pl.max_horizontal(
         pl.col("_sp") * pl.col("_sv"), pl.lit(1e-12)

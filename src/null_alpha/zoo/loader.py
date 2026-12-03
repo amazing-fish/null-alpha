@@ -72,16 +72,17 @@ def _apply_params_override(spec: FactorSpec, params_override: Mapping[str, Any] 
         name=spec.name,
         fn=spec.fn,
         params=merged,
-        param_grid=dict(spec.param_grid),
+        param_grid=dict(spec.param_grid) if spec.param_grid is not None else None,
         description=spec.description,
+        direction=spec.direction,
     )
 
 
 def _split_plugin_spec(spec_str: str) -> tuple[str, str | None]:
-    """Split 'path/to/file.py:attr' or 'pkg.mod:attr' safely (handling Windows drive letters too)."""
-    if ":" not in spec_str:
-        return spec_str, None
+    """Split 'path/to/file.py:attr' or 'pkg.mod:attr' safely (preserving Windows drive prefixes)."""
     idx = spec_str.rfind(":")
+    if idx == -1 or (idx == 1 and spec_str[0].isalpha()):
+        return spec_str, None
     target, attr = spec_str[:idx].strip(), spec_str[idx + 1 :].strip()
     if not attr:
         raise ValueError(f"Empty symbol name after ':' in factor spec {spec_str!r}")

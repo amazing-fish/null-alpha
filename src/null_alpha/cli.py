@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out,
             config=cfg,
             manifest_path=manifest_path,
-            extract_dir=args.cache_dir / "qlib_extracted",
+            extract_dir=None,
             overwrite=bool(args.overwrite),
         )
         print(
@@ -250,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             bars_daily=tables.bars_daily,
             adj_factors=tables.adj_factors,
             security_master_pit=tables.security_master_pit,
+            source_kind="cn_ashare_parquet",
             oos_lockbox_start=oos_start,
             metadata={"adapter": "CNAshareParquetAdapter", "source_dir": str(args.source_dir)},
             overwrite=bool(args.overwrite),

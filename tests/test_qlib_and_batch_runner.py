@@ -265,3 +265,78 @@ def test_batch_audit_scoreboard_determinism_and_cli_path_guard(tmp_path: Path) -
                 str(snap_dir / "manifest.json"),
             ]
         )
+
+    # Batch ledger collision guard: per-factor audit path must not overwrite shared TrialLedger
+    conflict_dir = tmp_path / "conflict_batch"
+    with pytest.raises(ValueError, match="TrialLedger"):
+        cli_main(
+            [
+                "batch-audit",
+                "--snapshot",
+                str(snap_dir),
+                "--factors",
+                "rev21",
+                "--skip-gate3",
+                "--ledger",
+                str(conflict_dir / "rev21_audit.json"),
+                "--out-dir",
+                str(conflict_dir),
+            ]
+        )
+
+
+def test_round1_review_regressions(tmp_path: Path) -> None:
+    from null_alpha.batch import _allocate_unique_stems
+    from null_alpha.pit.adapters.qlib_cn import extract_qlib_archive
+    from null_alpha.pit.view import FactorSpec
+    from null_alpha.zoo.loader import _apply_params_override, _split_plugin_spec
+
+    # 1. verify_qlib_archive rejects empty/missing archive_sha256
+    qdir = _make_mini_qlib_dir(tmp_path / "src")
+    archive_path = tmp_path / "qlib_bin.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        tf.add(qdir, arcname="qlib_bin")
+    bad_manifest = tmp_path / "empty_manifest.json"
+    bad_manifest.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="archive_sha256"):
+        verify_qlib_archive(archive_path, bad_manifest)
+
+    # 2. extract_qlib_archive removes stale files from prior extraction
+    ext_dir = tmp_path / "clean_ext"
+    stale = ext_dir / "qlib_bin" / "stale_marker.txt"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("stale", encoding="utf-8")
+    extract_qlib_archive(archive_path, ext_dir)
+    assert not stale.exists()
+
+    # 3. ingest_qlib_cn_snapshot persists non-synthetic source_kind
+    snap = ingest_qlib_cn_snapshot(
+        archive_path,
+        tmp_path / "real_snap",
+        config=QlibIngestConfig(mainboard_only=True, min_valid_bars=20),
+    )
+    assert snap.manifest["source_kind"] == "qlib_cn"
+
+    # 4. _apply_params_override preserves direction=-1 and param_grid=None
+    dummy_fn = ALL_BUILTIN_ZOO["rev21"].fn
+    spec = FactorSpec(name="neg_spec", fn=dummy_fn, params={"a": 1}, param_grid=None, direction=-1)
+    updated = _apply_params_override(spec, {"a": 2})
+    assert updated.direction == -1
+    assert updated.param_grid is None
+    assert updated.params["a"] == 2
+
+    # 5. _split_plugin_spec preserves Windows drive paths without symbol
+    assert _split_plugin_spec(r"C:\factors.py") == (r"C:\factors.py", None)
+    assert _split_plugin_spec(r"C:\factors.py:MY_SPEC") == (r"C:\factors.py", "MY_SPEC")
+
+    # 6. _allocate_unique_stems prevents collisions for 'a', 'a_2', 'a!'
+    stems = _allocate_unique_stems(
+        [
+            FactorSpec(name="a", fn=dummy_fn),
+            FactorSpec(name="a_2", fn=dummy_fn),
+            FactorSpec(name="a!", fn=dummy_fn),
+        ]
+    )
+    assert len(set(stems)) == 3
+    assert stems == ["a", "a_2", "a_3"]
+

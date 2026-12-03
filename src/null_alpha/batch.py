@@ -239,6 +239,21 @@ class BatchAuditSummary:
         return path
 
 
+def _allocate_unique_stems(factors: Sequence[FactorSpec]) -> list[str]:
+    used_stems: set[str] = set()
+    allocated: list[str] = []
+    for factor in factors:
+        base = _safe_filename(factor.name)
+        candidate = base
+        suffix = 2
+        while candidate in used_stems:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used_stems.add(candidate)
+        allocated.append(candidate)
+    return allocated
+
+
 def run_batch_audit(
     snapshot: PITSnapshot,
     factors: Sequence[FactorSpec],
@@ -254,16 +269,36 @@ def run_batch_audit(
     if not factors:
         raise ValueError("factors must contain at least one FactorSpec")
     out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     cfg = config or PipelineConfig()
     ledger_path = trial_ledger_path if trial_ledger_path is not None else (out_dir / "trials.jsonl")
+    stems = _allocate_unique_stems(factors)
+
+    # Pre-validate every output file against snapshot root and effective TrialLedger before writing
+    snap_resolved = snapshot.root_dir.expanduser().resolve()
+    ledger_resolved = ledger_path.expanduser().resolve()
+    planned_outputs = [out_dir / "batch_summary.json", out_dir / "batch_scoreboard.html"]
+    for stem in stems:
+        planned_outputs.append(out_dir / f"{stem}_audit.json")
+        if render_factor_html:
+            planned_outputs.append(out_dir / f"{stem}_report.html")
+    for planned in planned_outputs:
+        p_res = planned.expanduser().resolve()
+        if p_res == snap_resolved or snap_resolved in p_res.parents:
+            raise ValueError(
+                f"Batch output path {planned} must not reside inside verified snapshot directory {snapshot.root_dir}"
+            )
+        if p_res == ledger_resolved:
+            raise ValueError(
+                f"Batch output path {planned} must not overwrite shared TrialLedger {ledger_path}"
+            )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     reports: list[AuditReport] = []
     rows: list[BatchFactorRow] = []
-    used_stems: set[str] = set()
     total = len(factors)
 
-    for idx, factor in enumerate(factors):
+    for idx, (factor, stem) in enumerate(zip(factors, stems, strict=True)):
         report = run_falsification_pipeline(
             snapshot,
             factor,
@@ -272,11 +307,6 @@ def run_batch_audit(
             trial_ledger_path=ledger_path,
         )
         reports.append(report)
-
-        stem = _safe_filename(factor.name)
-        if stem in used_stems:
-            stem = f"{stem}_{idx + 1}"
-        used_stems.add(stem)
 
         json_name = f"{stem}_audit.json"
         html_name = f"{stem}_report.html" if render_factor_html else None
