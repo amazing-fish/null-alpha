@@ -13,6 +13,7 @@ PKG_ROOT = REPO_ROOT / "src" / "null_alpha"
 CORE_SUBPACKAGES = ("contracts", "pit", "stats", "gates")
 FORBIDDEN_CORE_IMPORTS = (
     "null_alpha.cli",
+    "null_alpha.data_fetch",
     "null_alpha.report",
     "alphalens",
     "matplotlib",
