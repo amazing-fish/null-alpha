@@ -14,7 +14,8 @@ Cross-sectional multi-factor falsification and backtesting laboratory (**做深�
 - **Gate 2 · Mainboard Execution & Cost Attribution (`null_alpha.gates.gate2_execution`)**: Strict $T+1$ Open/VWAP execution, unadjusted $\pm 10\%$ limit-up buy blocks (cash retained) & limit-down/suspension carryover, bilateral commission + `0.05%` sell stamp duty + $\sqrt{\text{ADV}}$ market impact, Long-Only Excess primary + Long-Short auxiliary, ExTopN (dates & assets), and `< 1e-9` accounting conservation.
 - **Gate 3 · High-Compute Statistical Falsification (`null_alpha.gates.gate3_falsify`)**: Numba 1,000x cross-sectional & block-signflip permutation tests, 2D parameter plateau/cliff ablation, CSCV / PBO, hash-chained `TrialLedger` tracking total trials $M$, `arch` Hansen SPA / WRC & StationaryBootstrap, and Bailey–López de Prado DSR.
 - **Gate 4 · OOS Lockbox Decay & Offline Report (`null_alpha.gates.gate4_oos`, `null_alpha.report`)**: Read-only OOS Lockbox split, IS vs OOS IC/Sharpe retention, temporal IC trend slope, canonical `audit.json`, and deterministic zero-CDN single-file offline HTML report.
-- **Golden Calibration Zoo (`null_alpha.zoo`)**: `rev21`, `ivol`, `amihud`.
+- **Golden & Price-Volume Trial Zoo (`null_alpha.zoo`)**: 3 academic calibration benchmarks (`rev21`, `ivol`, `amihud`) + 6 causal China A-share price-volume factors (`pv_corr20`, `amp20`, `overnight_rev20`, `intraday_rev20`, `vol_shock20`, `skew20`), plus a dynamic custom factor plugin loader (`--factor path/to/my_factors.py:my_fn`).
+- **Open-Source Real A-Share Ingestion & Batch Scoreboard (`null_alpha.pit.adapters.qlib_cn`, `null_alpha.batch`)**: Offline pure-NumPy/Polars converter for `chenditc/investment_data` Qlib CN releases (with SHA-256 verification and historical delisted stock retention), isolated CLI downloader (`fetch-qlib-cn`), and multi-factor `batch-audit` with zero-CDN offline HTML comparison scoreboard.
 
 ## Quick Start
 
@@ -22,19 +23,40 @@ Cross-sectional multi-factor falsification and backtesting laboratory (**做深�
 uv venv .venv
 uv pip install --python .venv/bin/python -e ".[dev,reconcile]"
 
-# Run all 5 automated pytest Oracles + MarketProfile & architecture contracts
+# Run all automated pytest Oracles + MarketProfile, Qlib ingest, batch runner & architecture contracts
 .venv/bin/pytest -v
 
-# Build synthetic multi-board PIT snapshot and audit rev21 under cn_a_mainboard
+# 1) Build synthetic multi-board PIT snapshot and run a 9-factor batch trial
 .venv/bin/null-alpha build-synthetic --out ./snapshots/demo --assets 120 --days 320
-.venv/bin/null-alpha audit \
+.venv/bin/null-alpha batch-audit \
   --snapshot ./snapshots/demo \
   --market cn_a_mainboard \
-  --factor rev21 \
+  --factors all \
   --profile screening \
-  --ledger ./artifacts/trials.jsonl \
-  --out-json ./artifacts/rev21_audit.json \
-  --out-html ./artifacts/rev21_report.html
+  --out-dir ./artifacts/demo_batch
+
+# 2) Download verified open-source real China A-share mainboard data (chenditc/investment_data) & trial run
+.venv/bin/null-alpha fetch-qlib-cn \
+  --cache-dir ./data_cache \
+  --with-dolthub-list \
+  --universe csi800.txt \
+  --start 2021-01-01 \
+  --end 2026-12-02 \
+  --oos-start 2025-01-01 \
+  --out ./snapshots/cn_mainboard_real
+
+.venv/bin/null-alpha batch-audit \
+  --snapshot ./snapshots/cn_mainboard_real \
+  --market cn_a_mainboard \
+  --factors all \
+  --horizon 5 \
+  --rebalance-freq 5 \
+  --profile screening \
+  --out-dir ./artifacts/real_mainboard_batch
+
+# Or pass your own Python factor plugin (FactorSpec or callable(view, params) -> DataFrame):
+# .venv/bin/null-alpha audit --snapshot ./snapshots/cn_mainboard_real \
+#   --factor ./my_factors.py:my_alpha_fn --out-json ./artifacts/my_alpha.json --out-html ./artifacts/my_alpha.html
 ```
 
 Pass `--skip-gate3` for fast daily screening, or `--profile strict` for publication-grade auditing.

@@ -688,7 +688,11 @@ def run_gate2_execution(
         share_q = np.where(total_counts > 0, q_counts[q] / np.maximum(total_counts, 1.0), 0.0)
         merged_q_exec += share_q * q_sims[q].exec_to_exec_gross_returns
 
-    nav_err = float(abs(long_sim.net_nav[-1] - np.prod(1.0 + long_sim.net_returns)))
+    nav_err = (
+        float(abs(long_sim.net_nav[-1] - np.prod(1.0 + long_sim.net_returns)))
+        if long_sim.net_nav.size > 0
+        else 0.0
+    )
     max_w_err = max(bench_sim.max_weight_sum_err, *(sim.max_weight_sum_err for sim in q_sims.values()))
     merge_bench_diff = (
         float(np.max(np.abs(merged_q_exec[1 : T - 1] - bench_sim.exec_to_exec_gross_returns[1 : T - 1])))
