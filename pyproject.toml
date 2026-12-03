@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "null-alpha"
+version = "0.1.0"
+description = "Cross-sectional multi-factor falsification and backtesting laboratory"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "polars>=1.21,<2",
+    "duckdb>=1.1,<2",
+    "numpy>=2.0,<2.3",
+    "scipy>=1.14,<2",
+    "arch>=7.0,<8",
+    "pandas>=2.2,<3",
+    "numba>=0.61,<1",
+    "pyarrow>=17.0,<20",
+]
+
+[project.optional-dependencies]
+reconcile = [
+    "alphalens-reloaded>=0.4.3",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[project.scripts]
+null-alpha = "null_alpha.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/null_alpha"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
