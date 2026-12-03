@@ -236,10 +236,39 @@ def _build_market_cube(
     )
     enriched = panel.sort(["asset_id", "trade_date"]).with_columns(
         pl.col("daily_ret")
+        .shift(1)
+        .over("asset_id")
         .rolling_std(window_size=20, min_samples=5)
         .over("asset_id")
         .fill_null(0.02)
-        .alias("sigma_20d"),
+        .alias("sigma_20d_lag1"),
+        pl.col("adv_20d")
+        .shift(1)
+        .over("asset_id")
+        .fill_null(pl.col("adv_20d"))
+        .alias("adv_20d_lag1"),
+        pl.when(pl.col("limit_up_price").is_not_null())
+        .then(pl.col("limit_up_price"))
+        .when(
+            pl.col("prev_close").is_not_null()
+            & (pl.col("prev_close") > 0.0)
+            & pl.col("limit_pct").is_not_null()
+            & (pl.col("limit_pct") > 0.0)
+        )
+        .then((pl.col("prev_close") * (1.0 + pl.col("limit_pct"))).round(4))
+        .otherwise(None)
+        .alias("_eff_limit_up"),
+        pl.when(pl.col("limit_down_price").is_not_null())
+        .then(pl.col("limit_down_price"))
+        .when(
+            pl.col("prev_close").is_not_null()
+            & (pl.col("prev_close") > 0.0)
+            & pl.col("limit_pct").is_not_null()
+            & (pl.col("limit_pct") > 0.0)
+        )
+        .then((pl.col("prev_close") * (1.0 - pl.col("limit_pct"))).round(4))
+        .otherwise(None)
+        .alias("_eff_limit_down"),
         trad_col,
     )
 
@@ -251,7 +280,7 @@ def _build_market_cube(
     adj_close = np.full((T, N), np.nan, dtype=np.float64)
     lim_up = np.full((T, N), np.nan, dtype=np.float64)
     lim_dn = np.full((T, N), np.nan, dtype=np.float64)
-    adv20 = np.full((T, N), 1e8, dtype=np.float64)
+    adv20 = np.full((T, N), np.nan, dtype=np.float64)
     sigma20 = np.full((T, N), 0.02, dtype=np.float64)
 
     t_idx = np.array([d_map[d] for d in enriched["trade_date"].to_list()], dtype=np.int64)
@@ -268,10 +297,15 @@ def _build_market_cube(
     raw_exec[t_idx, a_idx] = raw_px
     adj_exec[t_idx, a_idx] = raw_px * adj_f_v
     adj_close[t_idx, a_idx] = enriched["adj_close"].to_numpy().astype(np.float64, copy=False)
-    lim_up[t_idx, a_idx] = enriched["limit_up_price"].to_numpy().astype(np.float64, copy=False)
-    lim_dn[t_idx, a_idx] = enriched["limit_down_price"].to_numpy().astype(np.float64, copy=False)
-    adv20[t_idx, a_idx] = np.maximum(enriched["adv_20d"].to_numpy().astype(np.float64, copy=False), 1.0)
-    sigma20[t_idx, a_idx] = np.clip(enriched["sigma_20d"].to_numpy().astype(np.float64, copy=False), 0.002, 0.20)
+    lim_up[t_idx, a_idx] = enriched["_eff_limit_up"].to_numpy().astype(np.float64, copy=False)
+    lim_dn[t_idx, a_idx] = enriched["_eff_limit_down"].to_numpy().astype(np.float64, copy=False)
+    adv20_raw = enriched["adv_20d_lag1"].to_numpy().astype(np.float64, copy=False)
+    adv20[t_idx, a_idx] = np.where(np.isfinite(adv20_raw) & (adv20_raw > 0.0), adv20_raw, np.nan)
+    sigma20[t_idx, a_idx] = np.clip(
+        np.nan_to_num(enriched["sigma_20d_lag1"].to_numpy().astype(np.float64, copy=False), nan=0.02),
+        0.002,
+        0.20,
+    )
 
     cube = {
         "alive": alive,
@@ -301,6 +335,7 @@ def _simulate_weight_schedule(
     T, N = target_weights.shape
     alive = cube["alive"]
     is_susp = cube["is_susp"]
+    pit_tradable = cube["pit_tradable"]
     raw_exec = cube["raw_exec"]
     adj_exec = cube["adj_exec"]
     adj_close = cube["adj_close"]
@@ -312,6 +347,8 @@ def _simulate_weight_schedule(
     w_eod = np.zeros(N, dtype=np.float64)
     w_cash = 1.0
     eod_weights_hist = np.zeros((T, N), dtype=np.float64)
+    pending_target = np.zeros(N, dtype=np.float64)
+    pending_mask = np.zeros(N, dtype=bool)
 
     gross_rets = np.zeros(T, dtype=np.float64)
     net_rets = np.zeros(T, dtype=np.float64)
@@ -336,6 +373,8 @@ def _simulate_weight_schedule(
         if gone.any():
             w_cash += float(np.sum(w_eod[gone]))
             w_eod[gone] = 0.0
+            pending_mask[gone] = False
+            pending_target[gone] = 0.0
 
         # 2. Overnight mark-to-market: t-1 adj_close -> t adj_exec
         prev_c = adj_close[t - 1]
@@ -350,30 +389,46 @@ def _simulate_weight_schedule(
         w_pre = (w_eod * (1.0 + r_on)) / m_on
         w_cash_pre = w_cash / m_on
 
-        # 3. Rebalancing at day t unadjusted execution price (delegated to MarketProfile when limits active)
+        # 3. Scheduled rebalance OR carryover retry of previously blocked orders
         do_rebal = ((t - 1) % max(cfg.rebalance_freq, 1)) == 0
-        if do_rebal:
-            w_tgt = np.where(alive[t], target_weights[t], 0.0)
-            desired = w_tgt - w_pre
+        has_retry = (not do_rebal) and bool(np.any(pending_mask))
+        if do_rebal or has_retry:
+            if do_rebal:
+                w_tgt = np.where(alive[t], target_weights[t], 0.0)
+                desired = w_tgt - w_pre
+                pending_mask[:] = False
+                pending_target[:] = 0.0
+            else:
+                w_tgt = np.where(pending_mask & alive[t], pending_target, w_pre)
+                desired = np.where(pending_mask, w_tgt - w_pre, 0.0)
 
+            base_tradable = alive[t] & (~is_susp[t]) & np.isfinite(raw_exec[t]) & (raw_exec[t] > 0)
             if cfg.enforce_limits:
                 if market_profile is not None:
                     can_buy = market_profile.can_buy_mask(raw_exec[t], lim_up[t], is_susp[t], alive[t])
                     can_sell = market_profile.can_sell_mask(raw_exec[t], lim_dn[t], is_susp[t], alive[t])
                 else:
-                    tradable = alive[t] & (~is_susp[t]) & np.isfinite(raw_exec[t]) & (raw_exec[t] > 0)
-                    can_buy = tradable & (~np.isfinite(lim_up[t]) | (raw_exec[t] < lim_up[t] - eps))
-                    can_sell = tradable & (~np.isfinite(lim_dn[t]) | (raw_exec[t] > lim_dn[t] + eps))
-
-                want_buy = desired > 1e-12
-                want_sell = desired < -1e-12
-                blocked_buys += int(np.sum(want_buy & (~can_buy)))
-                blocked_sells += int(np.sum(want_sell & (~can_sell)))
-
-                fills = np.where(want_buy & can_buy, desired, np.where(want_sell & can_sell, desired, 0.0))
+                    can_buy = base_tradable & (~np.isfinite(lim_up[t]) | (raw_exec[t] < lim_up[t] - eps))
+                    can_sell = base_tradable & (~np.isfinite(lim_dn[t]) | (raw_exec[t] > lim_dn[t] + eps))
+                # Enforce execution-day PIT eligibility (e.g., newly ST on day t) on NEW buys; sells remain allowed
+                can_buy = can_buy & pit_tradable[t]
             else:
-                tradable = alive[t] & np.isfinite(raw_exec[t]) & (raw_exec[t] > 0)
-                fills = np.where(tradable, desired, 0.0)
+                can_buy = base_tradable
+                can_sell = base_tradable
+
+            want_buy = desired > 1e-12
+            want_sell = desired < -1e-12
+            blocked_buy_mask = want_buy & (~can_buy)
+            blocked_sell_mask = want_sell & (~can_sell)
+            blocked_buys += int(np.sum(blocked_buy_mask))
+            blocked_sells += int(np.sum(blocked_sell_mask))
+
+            # Persist blocked orders for retry on subsequent execution days until filled or next rebalance
+            still_blocked = blocked_buy_mask | blocked_sell_mask
+            pending_mask = still_blocked
+            pending_target = np.where(still_blocked, w_tgt, 0.0)
+
+            fills = np.where(want_buy & can_buy, desired, np.where(want_sell & can_sell, desired, 0.0))
 
             buys = np.maximum(fills, 0.0)
             sells = np.maximum(-fills, 0.0)
@@ -392,19 +447,30 @@ def _simulate_weight_schedule(
         w_cash_post = 1.0 - float(np.sum(w_post))
         max_w_err = max(max_w_err, abs((float(np.sum(w_post)) + w_cash_post) - 1.0))
 
-        # 4. Transaction costs: bilateral commission + sell stamp duty + sqrt(ADV) impact
+        # 4. Transaction costs: bilateral commission + sell stamp duty + sqrt(ADV) impact (filled assets only)
         buy_to = float(np.sum(buys))
         sell_to = float(np.sum(sells))
         one_way = 0.5 * (buy_to + sell_to)
-        exp_cost = comm_rate * (buy_to + sell_to) + stamp_rate * sell_to
+        exp_cost_vec = comm_rate * (buys + sells) + stamp_rate * sells
+        exp_cost = float(np.sum(exp_cost_vec))
 
+        imp_cost_vec = np.zeros(N, dtype=np.float64)
         if cfg.impact_coeff > 0.0 and (buy_to + sell_to) > 0.0:
             abs_d = np.abs(fills)
-            trade_notional = abs_d * cfg.portfolio_notional
-            participation = trade_notional / np.maximum(adv20[t], 1.0)
-            imp_cost = float(np.sum(abs_d * cfg.impact_coeff * sigma20[t] * np.sqrt(participation)))
-        else:
-            imp_cost = 0.0
+            filled = abs_d > 0.0
+            if np.any(filled):
+                adv_filled = adv20[t][filled]
+                # Conservative fallback for missing ADV on a filled asset: 1% of portfolio notional
+                safe_adv = np.where(
+                    np.isfinite(adv_filled) & (adv_filled > 0.0),
+                    adv_filled,
+                    max(cfg.portfolio_notional * 0.01, 1.0),
+                )
+                participation = (abs_d[filled] * cfg.portfolio_notional) / np.maximum(safe_adv, 1.0)
+                imp_cost_vec[filled] = (
+                    abs_d[filled] * cfg.impact_coeff * sigma20[t][filled] * np.sqrt(participation)
+                )
+        imp_cost = float(np.sum(imp_cost_vec))
         total_cost = min(exp_cost + imp_cost, 0.99)
 
         # 5. Intraday mark-to-market: t adj_exec -> t adj_close
@@ -420,7 +486,9 @@ def _simulate_weight_schedule(
         gross_ret = m_on * m_intra - 1.0
         net_ret = m_on * (1.0 - total_cost) * m_intra - 1.0
 
-        contrib = w_eod * r_on + m_on * w_post * r_intra
+        # Exact stock-level NET PnL attribution (gross contribution minus per-asset fees & impact)
+        asset_cost_vec = exp_cost_vec + imp_cost_vec
+        contrib = w_eod * r_on + m_on * (w_post * r_intra - asset_cost_vec * m_intra)
         asset_pnl += contrib
 
         gross_rets[t] = gross_ret
@@ -512,24 +580,20 @@ def run_gate2_execution(
 
     alive = cube["alive"]
     pit_tradable = cube["pit_tradable"]
-    raw_exec = cube["raw_exec"]
     for t in range(1, T):
+        # Prior-close market eligibility (no next-session quote lookahead!)
+        mkt_elig = alive[t - 1] & pit_tradable[t - 1]
+        n_mkt = int(np.sum(mkt_elig))
+        if n_mkt > 0:
+            bench_targets[t, mkt_elig] = 1.0 / n_mkt
+
         sig_prev = sig_mat[t - 1]
-        # Eligible pool at t-1 signal: PIT tradable on t-1 (no ST/IPO<60/susp), valid signal, alive at t
-        elig = (
-            alive[t - 1]
-            & pit_tradable[t - 1]
-            & alive[t]
-            & np.isfinite(sig_prev)
-            & np.isfinite(raw_exec[t])
-            & (raw_exec[t] > 0)
-        )
-        n_elig = int(np.sum(elig))
+        factor_elig = mkt_elig & np.isfinite(sig_prev)
+        n_elig = int(np.sum(factor_elig))
         if n_elig < Q:
             continue
 
-        bench_targets[t, elig] = 1.0 / n_elig
-        idx_elig = np.where(elig)[0]
+        idx_elig = np.where(factor_elig)[0]
         ranks = scipy_stats.rankdata(sig_prev[idx_elig], method="ordinal")
         q_assign = np.minimum(Q, np.floor((ranks - 1.0) * Q / n_elig).astype(np.int64) + 1)
         for q in range(1, Q + 1):
@@ -539,20 +603,22 @@ def run_gate2_execution(
             if cnt > 0:
                 q_targets[q][t, members] = 1.0 / cnt
 
-    # Tradable equal-weight benchmark for the market universe
+    # Tradable equal-weight benchmark uses same fill restrictions as factor legs (with 0 fees)
     bench_cfg = ExecutionConfig(
         signal_col=cfg.signal_col,
         n_quantiles=Q,
         exec_price=cfg.exec_price,
         rebalance_freq=cfg.rebalance_freq,
-        enforce_limits=False,
+        enforce_limits=cfg.enforce_limits,
         commission_bps=0.0,
         stamp_duty_bps=0.0,
         impact_coeff=0.0,
         annualization_days=cfg.annualization_days,
         primary_perspective=cfg.primary_perspective,
     )
-    bench_sim = _simulate_weight_schedule(dates, assets, cube, bench_targets, bench_cfg)
+    bench_sim = _simulate_weight_schedule(
+        dates, assets, cube, bench_targets, bench_cfg, market_profile=market_profile
+    )
 
     q_sims: dict[int, LegSimulationResult] = {}
     for q in range(1, Q + 1):

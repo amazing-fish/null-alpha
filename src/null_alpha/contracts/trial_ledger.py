@@ -112,32 +112,45 @@ class TrialLedger:
         is_sharpe: float,
         is_returns: np.ndarray | list[float] | None = None,
     ) -> TrialEntry:
-        """Append a new trial record with chained SHA-256 integrity."""
-        existing = self.load_entries(verify=True)
-        prev_sha = existing[-1].entry_sha256 if existing else _GENESIS_HASH
-        next_idx = len(existing) + 1
-        rets_list = (
-            [round(float(x), 8) for x in np.asarray(is_returns, dtype=np.float64) if np.isfinite(x)]
-            if is_returns is not None
-            else []
-        )
-        core = {
-            "trial_index": next_idx,
-            "factor_name": factor_name,
-            "factor_params": factor_params,
-            "snapshot_sha256": snapshot_sha256,
-            "gate_reached": gate_reached,
-            "status": status,
-            "is_sharpe": float(is_sharpe) if np.isfinite(is_sharpe) else 0.0,
-            "is_returns": rets_list,
-            "prev_entry_sha256": prev_sha,
-        }
-        entry_sha = canonical_sha256(core)
-        full = {**core, "entry_sha256": entry_sha}
+        """Append a new trial record with chained SHA-256 integrity under an exclusive file lock."""
+        import fcntl
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(canonical_json(full) + "\n")
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                existing = self.load_entries(verify=True)
+                prev_sha = existing[-1].entry_sha256 if existing else _GENESIS_HASH
+                next_idx = len(existing) + 1
+                rets_list = (
+                    [
+                        round(float(x), 8)
+                        for x in np.asarray(is_returns, dtype=np.float64)
+                        if np.isfinite(x)
+                    ]
+                    if is_returns is not None
+                    else []
+                )
+                core = {
+                    "trial_index": next_idx,
+                    "factor_name": factor_name,
+                    "factor_params": factor_params,
+                    "snapshot_sha256": snapshot_sha256,
+                    "gate_reached": gate_reached,
+                    "status": status,
+                    "is_sharpe": float(is_sharpe) if np.isfinite(is_sharpe) else 0.0,
+                    "is_returns": rets_list,
+                    "prev_entry_sha256": prev_sha,
+                }
+                entry_sha = canonical_sha256(core)
+                full = {**core, "entry_sha256": entry_sha}
+
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(canonical_json(full) + "\n")
+                    fh.flush()
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
         return TrialEntry(
             trial_index=next_idx,

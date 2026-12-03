@@ -101,10 +101,23 @@ def run_gate4_oos_audit(
             rejection_reasons=(),
         )
 
+    from null_alpha.gates.gate1_hygiene import check_causal_invariance
+
     full_end = snapshot.trade_dates[-1]
+    is_end = snapshot.is_end_date
     full_view = PITPanelView(snapshot, as_of_date=full_end)
     full_panel = full_view.panel(with_adjusted_prices=True)
     raw_factor = evaluate_factor_panel(factor, full_view)
+
+    # Probe causality across the full timeline (catches OOS-only lookahead branches)
+    oos_causal = check_causal_invariance(
+        snapshot,
+        factor,
+        as_of_end=full_end,
+        full_factor_df=raw_factor,
+        n_probes=3,
+        tol=thresholds.g1_causal_tol,
+    )
 
     if market_profile is not None:
         universe_panel = full_panel.filter(market_profile.filter_universe_expr())
@@ -129,19 +142,26 @@ def run_gate4_oos_audit(
         trad_factor, style_df, style_columns=style_cols, industry_col=ind_col
     )
 
-    fwd_df = _compute_forward_returns(universe_panel, (primary_horizon,))
-    eval_df = norm_df.join(fwd_df, on=["trade_date", "asset_id"], how="inner").sort(
-        ["trade_date", "asset_id"]
-    )
     ret_col = f"fwd_ret_{primary_horizon}"
+    # Strictly isolate IS forward returns to prices <= is_end so OOS Lockbox prices NEVER leak into IS baseline
+    is_universe_panel = universe_panel.filter(pl.col("trade_date") <= is_end)
+    fwd_is_df = _compute_forward_returns(is_universe_panel, (primary_horizon,))
+    eval_is_df = norm_df.filter(pl.col("trade_date") <= is_end).join(
+        fwd_is_df, on=["trade_date", "asset_id"], how="inner"
+    ).sort(["trade_date", "asset_id"])
 
-    ic_raw_all = _daily_ic_series(eval_df, "factor_raw", ret_col)
-    ic_ortho_all = _daily_ic_series(eval_df, "factor_ortho", ret_col)
+    fwd_all_df = _compute_forward_returns(universe_panel, (primary_horizon,))
+    eval_oos_df = norm_df.filter(pl.col("trade_date") >= oos_start).join(
+        fwd_all_df, on=["trade_date", "asset_id"], how="inner"
+    ).sort(["trade_date", "asset_id"])
 
-    ic_raw_is = ic_raw_all.filter(pl.col("trade_date") < oos_start)
-    ic_raw_oos = ic_raw_all.filter(pl.col("trade_date") >= oos_start)
-    ic_ortho_is = ic_ortho_all.filter(pl.col("trade_date") < oos_start)
-    ic_ortho_oos = ic_ortho_all.filter(pl.col("trade_date") >= oos_start)
+    ic_raw_is = _daily_ic_series(eval_is_df, "factor_raw", ret_col)
+    ic_raw_oos = _daily_ic_series(eval_oos_df, "factor_raw", ret_col)
+    ic_ortho_is = _daily_ic_series(eval_is_df, "factor_ortho", ret_col)
+    ic_ortho_oos = _daily_ic_series(eval_oos_df, "factor_ortho", ret_col)
+
+    ic_raw_all = pl.concat([ic_raw_is, ic_raw_oos]).sort("trade_date")
+    ic_ortho_all = pl.concat([ic_ortho_is, ic_ortho_oos]).sort("trade_date")
 
     raw_is_hac = newey_west_summary(ic_raw_is["ic"].to_numpy(), horizon=primary_horizon)
     raw_oos_hac = newey_west_summary(ic_raw_oos["ic"].to_numpy(), horizon=primary_horizon)
@@ -184,6 +204,29 @@ def run_gate4_oos_audit(
 
     checks: list[GateCheck] = []
     rejections: list[str] = []
+
+    if not oos_causal.passed:
+        msg = oos_causal.failure_detail or "Causal invariance violation detected in OOS window"
+        checks.append(
+            GateCheck(
+                name="oos_causal_invariance",
+                status="REJECT",
+                value=oos_causal.max_abs_diff,
+                threshold=f"<= {thresholds.g1_causal_tol:.1e}",
+                reason=msg,
+            )
+        )
+        rejections.append(f"OOS_CAUSAL_LEAKAGE: {msg}")
+    else:
+        checks.append(
+            GateCheck(
+                name="oos_causal_invariance",
+                status="PASS",
+                value=oos_causal.max_abs_diff,
+                threshold=f"<= {thresholds.g1_causal_tol:.1e}",
+                reason=f"Sampled full-timeline causal check passed across {oos_causal.n_probes} probes",
+            )
+        )
 
     if thresholds.g4_require_oos_same_sign:
         sign_status: GateStatus = "PASS" if same_sign else "REJECT"

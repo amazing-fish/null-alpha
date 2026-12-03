@@ -152,4 +152,9 @@ def evaluate_factor_panel(
         )
         .sort(["trade_date", "asset_id"])
     )
+    dup_count = out.height - out.unique(subset=["trade_date", "asset_id"]).height
+    if dup_count > 0:
+        raise ValueError(
+            f"Factor '{factor.name}' has {dup_count} duplicate (trade_date, asset_id) rows"
+        )
     return out

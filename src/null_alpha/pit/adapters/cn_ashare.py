@@ -30,13 +30,19 @@ class Default5mAggregator:
             (pl.col("close") / pl.col("close").shift(1).over(["asset_id", "trade_date"]) - 1.0)
             .pow(2)
             .alias("_ret_sq"),
-            pl.int_range(pl.len()).over(["asset_id", "trade_date"]).alias("_bar_idx"),
+            (
+                (pl.col("bar_time").cast(pl.Utf8) >= "09:30")
+                & (pl.col("bar_time").cast(pl.Utf8) <= "10:00")
+            ).alias("_in_open30"),
         )
         return ordered.group_by(["trade_date", "asset_id"]).agg(
-            (
-                pl.col("amount").filter(pl.col("_bar_idx") < 6).sum()
-                / pl.col("volume").filter(pl.col("_bar_idx") < 6).sum()
-            ).alias("intraday_open30_vwap"),
+            pl.when(pl.col("volume").filter(pl.col("_in_open30")).sum() > 0.0)
+            .then(
+                pl.col("amount").filter(pl.col("_in_open30")).sum()
+                / pl.col("volume").filter(pl.col("_in_open30")).sum()
+            )
+            .otherwise(None)
+            .alias("intraday_open30_vwap"),
             pl.col("_ret_sq").sum().sqrt().alias("intraday_rv"),
         )
 

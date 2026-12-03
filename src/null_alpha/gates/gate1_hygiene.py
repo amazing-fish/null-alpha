@@ -154,10 +154,10 @@ def check_causal_invariance(
     )
 
 
-def _spearman_fast(x: np.ndarray, y: np.ndarray) -> float:
+def _spearman_fast(x: np.ndarray, y: np.ndarray, *, min_pairs: int = 5) -> float:
     """Fast exact Spearman rank correlation with average tie-handling."""
     valid = np.isfinite(x) & np.isfinite(y)
-    if valid.sum() < 5:
+    if valid.sum() < min_pairs:
         return float("nan")
     rx = scipy_stats.rankdata(x[valid], method="average")
     ry = scipy_stats.rankdata(y[valid], method="average")
@@ -175,9 +175,10 @@ def _compute_forward_returns(
 ) -> pl.DataFrame:
     """Compute close-to-close PIT-adjusted forward returns for each horizon h."""
     ordered = panel.sort(["asset_id", "trade_date"])
+    eval_horizons = tuple(sorted({*horizons, 1}))
     exprs = [
         (pl.col("adj_close").shift(-h).over("asset_id") / pl.col("adj_close") - 1.0).alias(f"fwd_ret_{h}")
-        for h in horizons
+        for h in eval_horizons
     ]
     # Also compute 1-day step returns shifted by k for decay half-life estimation
     for lag in (1, 2, 5, 10, 21):
@@ -189,7 +190,13 @@ def _compute_forward_returns(
             ).alias(f"step_ret_lag_{lag}")
         )
     return ordered.with_columns(exprs).select(
-        ["trade_date", "asset_id", "is_suspended", *(f"fwd_ret_{h}" for h in horizons), *(f"step_ret_lag_{k}" for k in (1, 2, 5, 10, 21))]
+        [
+            "trade_date",
+            "asset_id",
+            "is_suspended",
+            *(f"fwd_ret_{h}" for h in eval_horizons),
+            *(f"step_ret_lag_{k}" for k in (1, 2, 5, 10, 21)),
+        ]
     )
 
 
@@ -266,7 +273,7 @@ def _quantile_analysis(
     }
     q_vals = np.array([mean_by_q[f"Q{q}"] for q in range(1, n_quantiles + 1)], dtype=np.float64)
     q_nums = np.arange(1, n_quantiles + 1, dtype=np.float64)
-    mono_rho = _spearman_fast(q_nums, q_vals) if len(q_vals) >= 3 else 0.0
+    mono_rho = _spearman_fast(q_nums, q_vals, min_pairs=3) if len(q_vals) >= 3 else 0.0
     if not np.isfinite(mono_rho):
         mono_rho = 0.0
     top_bottom_spread = float(q_vals[-1] - q_vals[0])
@@ -403,9 +410,17 @@ def run_gate1_hygiene(
         ic_decay_raw[str(h)] = newey_west_summary(s_raw["ic"].to_numpy(), horizon=h).to_dict()
         ic_decay_ortho[str(h)] = newey_west_summary(s_ortho["ic"].to_numpy(), horizon=h).to_dict()
 
-    # Single-step lag IC for half-life estimation (raw & ortho)
-    step_ic_raw: dict[int, float] = {0: float(ic_decay_raw["1"]["mean"])}
-    step_ic_ortho: dict[int, float] = {0: float(ic_decay_ortho["1"]["mean"])}
+    # Single-step lag IC for half-life estimation (compute 1d baseline even if caller omitted 1 from horizons)
+    if "1" in ic_decay_raw:
+        base_ic_raw = float(ic_decay_raw["1"]["mean"])
+        base_ic_ortho = float(ic_decay_ortho["1"]["mean"])
+    else:
+        s1_raw = _daily_ic_series(eval_df, "factor_raw", "fwd_ret_1")
+        s1_ortho = _daily_ic_series(eval_df, "factor_ortho", "fwd_ret_1")
+        base_ic_raw = float(s1_raw["ic"].mean()) if s1_raw.height > 0 else 0.0
+        base_ic_ortho = float(s1_ortho["ic"].mean()) if s1_ortho.height > 0 else 0.0
+    step_ic_raw: dict[int, float] = {0: base_ic_raw}
+    step_ic_ortho: dict[int, float] = {0: base_ic_ortho}
     for lag in (1, 2, 5, 10, 21):
         col = f"step_ret_lag_{lag}"
         sr = _daily_ic_series(eval_df, "factor_raw", col)
@@ -432,7 +447,7 @@ def run_gate1_hygiene(
                 status="PASS",
                 value=causal.max_abs_diff,
                 threshold=f"<= {thresholds.g1_causal_tol:.1e}",
-                reason=f"Passed across {causal.n_probes} truncated PIT probes",
+                reason=f"Sampled causal invariance passed across {causal.n_probes} truncated PIT probes",
             )
         )
     else:

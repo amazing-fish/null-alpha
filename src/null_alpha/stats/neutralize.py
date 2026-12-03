@@ -124,7 +124,8 @@ def _ols_residualize(y: np.ndarray, design: np.ndarray) -> np.ndarray:
     valid = np.isfinite(y) & np.all(np.isfinite(design), axis=1)
     n_valid = int(valid.sum())
     if n_valid <= design.shape[1] + 2:
-        return _zscore_valid(y)
+        # Fail-closed: never return untreated raw factor values as orthogonalized residuals
+        return out
     yv = y[valid]
     xv = design[valid]
     coef, *_ = np.linalg.lstsq(xv, yv, rcond=None)

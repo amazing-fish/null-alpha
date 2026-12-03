@@ -51,13 +51,20 @@ class ExecutionRuleSpec:
 class MarketProfile(Protocol):
     """Pluggable market adapter protocol consumed by the market-agnostic Kernel."""
 
-    profile_id: str
-    display_name: str
-    annualization_days: float
-    cost_model: CostModelSpec
-    execution_rule: ExecutionRuleSpec
-    style_columns: tuple[str, ...]
-    industry_col: str | None
+    @property
+    def profile_id(self) -> str: ...
+    @property
+    def display_name(self) -> str: ...
+    @property
+    def annualization_days(self) -> float: ...
+    @property
+    def cost_model(self) -> CostModelSpec: ...
+    @property
+    def execution_rule(self) -> ExecutionRuleSpec: ...
+    @property
+    def style_columns(self) -> tuple[str, ...]: ...
+    @property
+    def industry_col(self) -> str | None: ...
 
     def filter_universe_expr(self) -> pl.Expr:
         """Polars expression defining structural market universe membership (keeps delisted)."""

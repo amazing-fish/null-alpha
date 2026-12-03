@@ -27,6 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_syn.add_argument("--assets", type=int, default=120)
     p_syn.add_argument("--days", type=int, default=320)
     p_syn.add_argument("--seed", type=int, default=42)
+    p_syn.add_argument("--overwrite", action="store_true", help="Explicitly replace an existing snapshot.")
 
     p_aud = sub.add_parser("audit", help="Run 4-gate falsification audit on a Golden Zoo factor.")
     p_aud.add_argument("--snapshot", type=Path, required=True)
@@ -52,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
         snap, _ = generate_synthetic_snapshot(
             args.out,
             SyntheticConfig(n_assets=args.assets, n_days=args.days, seed=args.seed),
-            overwrite=True,
+            overwrite=bool(args.overwrite),
         )
         print(f"Built snapshot {snap.snapshot_id} (manifest_sha256={snap.manifest_sha256[:16]}) at {args.out}")
         return 0

@@ -172,15 +172,22 @@ def load_snapshot(root_dir: Path, *, verify_hashes: bool = True) -> PITSnapshot:
         k: v for k, v in manifest.items() if k not in ("snapshot_id", "manifest_sha256")
     }
     computed_sha = canonical_sha256(core_manifest)
-    if verify_hashes and recorded_sha != computed_sha:
-        raise ManifestIntegrityError(
-            f"manifest_sha256 mismatch: recorded={recorded_sha}, computed={computed_sha}"
-        )
+    if verify_hashes:
+        if recorded_sha != computed_sha:
+            raise ManifestIntegrityError(
+                f"manifest_sha256 mismatch: recorded={recorded_sha}, computed={computed_sha}"
+            )
+        expected_id = f"pit_{computed_sha[:16]}"
+        if manifest.get("snapshot_id") != expected_id:
+            raise ManifestIntegrityError(
+                f"snapshot_id mismatch: recorded={manifest.get('snapshot_id')!r}, expected={expected_id!r}"
+            )
 
     tables_meta = manifest.get("tables")
     if not isinstance(tables_meta, dict):
         raise ManifestSchemaError("manifest.json missing 'tables' object")
 
+    resolved_root = root_dir.resolve()
     loaded: dict[str, pl.DataFrame] = {}
     for table_name, _, schema in _TABLE_FILES:
         entry = tables_meta.get(table_name)
@@ -189,7 +196,11 @@ def load_snapshot(root_dir: Path, *, verify_hashes: bool = True) -> PITSnapshot:
         rel = entry.get("relative_path")
         if not isinstance(rel, str):
             raise ManifestSchemaError(f"Invalid relative_path for table '{table_name}'")
-        file_path = root_dir / rel
+        file_path = (root_dir / rel).resolve()
+        if not file_path.is_relative_to(resolved_root):
+            raise ManifestIntegrityError(
+                f"Table '{table_name}' path escapes snapshot root: {rel!r}"
+            )
         if not file_path.exists():
             raise ManifestIntegrityError(f"Missing snapshot table file: {file_path}")
         if verify_hashes:
@@ -204,6 +215,14 @@ def load_snapshot(root_dir: Path, *, verify_hashes: bool = True) -> PITSnapshot:
                 f"Table '{table_name}' row count mismatch: recorded={entry.get('rows')}, actual={df.height}"
             )
         loaded[table_name] = validate_table_schema(df, schema, table_name)
+
+    base_keys = loaded["bars_daily"].select(["trade_date", "asset_id"])
+    for other_name in ("adj_factors", "security_master_pit"):
+        other_keys = loaded[other_name].select(["trade_date", "asset_id"])
+        if base_keys.height != other_keys.height or not base_keys.equals(other_keys):
+            raise ManifestSchemaError(
+                f"Table '{other_name}' keys (trade_date, asset_id) do not exactly match 'bars_daily'"
+            )
 
     oos_raw = manifest.get("oos_lockbox_start")
     oos_date = dt.date.fromisoformat(oos_raw) if isinstance(oos_raw, str) else None

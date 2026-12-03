@@ -320,13 +320,15 @@ def run_gate3_falsify(
     )
 
     # 3. Multi-trial matrix from TrialLedger + ablation grid + current factor
+    from null_alpha.contracts.canonical import canonical_json
+
     prior_cols: list[np.ndarray] = []
     prior_sharpes_period: list[float] = []
-    ledger_trial_count = 0
+    distinct_configs: set[tuple[str, str]] = {(factor.name, canonical_json(factor.params))}
     if trial_ledger is not None:
         entries = trial_ledger.snapshot_trials(snapshot.manifest_sha256)
-        ledger_trial_count = len(entries)
         for e in entries:
+            distinct_configs.add((e.factor_name, canonical_json(e.factor_params)))
             if len(e.is_returns) == net_r.size:
                 prior_cols.append(np.asarray(e.is_returns, dtype=np.float64))
             if math.isfinite(e.is_sharpe):
@@ -334,6 +336,22 @@ def run_gate3_falsify(
 
     grid_cols: list[np.ndarray] = []
     if ablation is not None and ablation.returns_matrix.shape[1] >= 2:
+        # Track distinct searched parameter configurations in the ablation grid
+        axes = ablation.axis_values
+        pnames = ablation.param_names
+        if len(pnames) == 1:
+            for v1 in axes[0]:
+                cfg_p = dict(factor.params)
+                cfg_p[pnames[0]] = v1
+                distinct_configs.add((factor.name, canonical_json(cfg_p)))
+        elif len(pnames) == 2:
+            for v1 in axes[0]:
+                for v2 in axes[1]:
+                    cfg_p = dict(factor.params)
+                    cfg_p[pnames[0]] = v1
+                    cfg_p[pnames[1]] = v2
+                    distinct_configs.add((factor.name, canonical_json(cfg_p)))
+
         T_grid = ablation.returns_matrix.shape[0]
         for k in range(ablation.returns_matrix.shape[1]):
             col = ablation.returns_matrix[:, k]
@@ -342,13 +360,17 @@ def run_gate3_falsify(
             elif T_grid > net_r.size and net_r.size > 0:
                 grid_cols.append(col[-net_r.size :])
 
-    spa_cols = [net_r] + [c for c in prior_cols if c.size == net_r.size]
-    if not prior_cols and grid_cols:
-        spa_cols = [net_r] + [c for c in grid_cols if c.size == net_r.size]
+    # Keep BOTH prior ledger trials AND grid variants in the SPA family alongside current factor at col 0
+    spa_cols = (
+        [net_r]
+        + [c for c in prior_cols if c.size == net_r.size]
+        + [c for c in grid_cols if c.size == net_r.size]
+    )
     spa_matrix = np.column_stack(spa_cols) if net_r.size >= 10 else np.empty((0, 0))
 
     spa_res: SPAResult = run_hansen_spa(
         spa_matrix,
+        target_col=0,
         block_size=cfg.block_size,
         n_bootstrap=cfg.n_bootstrap,
         seed=cfg.seed + 2,
@@ -361,8 +383,8 @@ def run_gate3_falsify(
         seed=cfg.seed + 3,
     )
 
-    n_grid_trials = ablation.returns_matrix.shape[1] if ablation is not None else 1
-    m_trials = max(1, ledger_trial_count + 1, n_grid_trials)
+    # Count union of distinct searched configurations across ledger, ablation grid, and current trial
+    m_trials = max(1, len(distinct_configs))
     if ablation is not None and ablation.returns_matrix.shape[1] >= 2:
         for k in range(ablation.returns_matrix.shape[1]):
             col = ablation.returns_matrix[:, k]
@@ -422,9 +444,18 @@ def run_gate3_falsify(
             )
         )
 
-    if cscv_res is not None and cscv_res.n_combinations > 0:
-        if cscv_res.pbo <= thresholds.g3_pbo_warn:
-            pbo_status: GateStatus = "PASS"
+    if cscv_res is not None:
+        if cscv_res.n_combinations == 0:
+            # Fail-closed: insufficient history for CSCV cannot produce PASS
+            pbo_status = "WARN" if thresholds.profile == "screening" else "REJECT"
+            pbo_reason = (
+                f"Insufficient observations for {cscv_res.n_subsets}-subset CSCV "
+                f"(0 combinations across {cscv_res.n_strategies} variants)"
+            )
+            if pbo_status == "REJECT":
+                rejections.append(f"CSCV_INSUFFICIENT_DATA: {pbo_reason}")
+        elif cscv_res.pbo <= thresholds.g3_pbo_warn:
+            pbo_status = "PASS"
             pbo_reason = (
                 f"CSCV PBO={cscv_res.pbo:.3f}, P(OOS loss)={cscv_res.prob_oos_loss:.3f} "
                 f"over {cscv_res.n_strategies} variants"
@@ -461,22 +492,28 @@ def run_gate3_falsify(
             )
         )
 
-    if spa_res.pvalue_consistent <= thresholds.g3_spa_pvalue_pass:
+    # Gate 3 SPA decision uses target-model family-adjusted p-value (prevents strong prior trial rescuing weak current factor)
+    target_spa_p = spa_res.pvalue_target_model
+    if target_spa_p <= thresholds.g3_spa_pvalue_pass:
         spa_status: GateStatus = "PASS"
-    elif spa_res.pvalue_consistent <= thresholds.g3_spa_pvalue_reject:
+    elif target_spa_p <= thresholds.g3_spa_pvalue_reject:
         spa_status = "WARN"
     else:
         spa_status = "REJECT"
         rejections.append(
-            f"SPA_NOT_SIGNIFICANT: p_consistent={spa_res.pvalue_consistent:.4f} > {thresholds.g3_spa_pvalue_reject:.2f}"
+            f"SPA_NOT_SIGNIFICANT: p_target={target_spa_p:.4f} > {thresholds.g3_spa_pvalue_reject:.2f} "
+            f"(family_consistent={spa_res.pvalue_consistent:.4f})"
         )
     checks.append(
         GateCheck(
             name="hansen_spa",
             status=spa_status,
-            value=spa_res.pvalue_consistent,
+            value=target_spa_p,
             threshold=f"<= {thresholds.g3_spa_pvalue_pass:.2f} (reject > {thresholds.g3_spa_pvalue_reject:.2f})",
-            reason=f"Hansen SPA consistent p-value on {perspective} across {spa_res.n_models} models (WRC upper={spa_res.pvalue_upper_wrc:.4f})",
+            reason=(
+                f"Target-model family-adjusted SPA p={target_spa_p:.4f} on {perspective} across "
+                f"{spa_res.n_models} models (global SPA={spa_res.pvalue_consistent:.4f}, WRC={spa_res.pvalue_upper_wrc:.4f})"
+            ),
         )
     )
 

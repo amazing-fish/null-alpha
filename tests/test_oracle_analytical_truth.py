@@ -116,26 +116,28 @@ def test_frictionless_reconciliation_with_alphalens_reloaded(tmp_path: Path) -> 
     fac_pd["trade_date"] = pd.to_datetime(fac_pd["trade_date"])
     fac_series = fac_pd.set_index(["trade_date", "asset_id"])["factor_raw"].sort_index()
 
-    factor_data = alphalens.utils.get_clean_factor_and_forward_returns(
-        fac_series,
-        prices,
-        quantiles=5,
-        periods=(1, 5),
-        max_loss=0.35,
-    )
-    al_ic = alphalens.performance.factor_information_coefficient(factor_data)
-    al_ic_1d = float(al_ic["1D"].mean())
-    al_ic_5d = float(al_ic["5D"].mean())
+    for horizon in (1, 5):
+        fd = alphalens.utils.get_clean_factor_and_forward_returns(
+            fac_series,
+            prices,
+            quantiles=5,
+            periods=(horizon,),
+            max_loss=0.35,
+        )
+        al_ic = alphalens.performance.factor_information_coefficient(fd)
+        al_dates = set(al_ic.index.date)
+        our_ic_df = g1.daily_ic_raw[horizon]
+        our_dates = set(our_ic_df["trade_date"].to_list())
+        shared = sorted(al_dates & our_dates)
+        shared_set = set(shared)
+        assert len(shared) >= 100
+        al_mask = [ts.date() in shared_set for ts in al_ic.index]
+        al_mean = float(al_ic.loc[al_mask, f"{horizon}D"].mean())
+        our_mean = float(our_ic_df.filter(pl.col("trade_date").is_in(shared))["ic"].mean())
+        assert abs(our_mean - al_mean) < 1e-4, (horizon, our_mean, al_mean)
 
-    our_ic_1d = float(g1.result.metrics["ic_decay_raw"]["1"]["mean"])
-    our_ic_5d = float(g1.result.metrics["ic_decay_raw"]["5"]["mean"])
-
-    # Note alphalens drops last max(periods) days across all periods; allow tight 3e-3 reconciliation tol
-    assert abs(our_ic_1d - al_ic_1d) < 3e-3, (our_ic_1d, al_ic_1d)
-    assert abs(our_ic_5d - al_ic_5d) < 3e-3, (our_ic_5d, al_ic_5d)
-
-    # Reconcile Q5 - Q1 1D spread sign & magnitude
-    al_q_mean, _ = alphalens.performance.mean_return_by_quantile(factor_data, demeaned=False)
-    al_spread_1d = float(al_q_mean["1D"].iloc[-1] - al_q_mean["1D"].iloc[0])
-    our_spread_1d = float(g1.result.metrics["quantiles_raw"]["top_bottom_spread"])
-    assert abs(our_spread_1d - al_spread_1d) < 2e-4, (our_spread_1d, al_spread_1d)
+        if horizon == 1:
+            al_q_mean, _ = alphalens.performance.mean_return_by_quantile(fd, demeaned=False)
+            al_spread_1d = float(al_q_mean["1D"].iloc[-1] - al_q_mean["1D"].iloc[0])
+            our_spread_1d = float(g1.result.metrics["quantiles_raw"]["top_bottom_spread"])
+            assert abs(our_spread_1d - al_spread_1d) < 2e-4, (our_spread_1d, al_spread_1d)

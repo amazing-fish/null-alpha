@@ -24,16 +24,29 @@ FORBIDDEN_CORE_IMPORTS = (
 )
 
 
-def _extract_imports(source: str) -> list[tuple[int, str]]:
+def _extract_imports(source: str, *, package: str) -> list[tuple[int, str]]:
     tree = ast.parse(source)
     found: list[tuple[int, str]] = []
+    pkg_parts = package.split(".")
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 found.append((node.lineno, alias.name))
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            found.append((node.lineno, node.module))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base_len = max(0, len(pkg_parts) - (node.level - 1))
+                prefix = ".".join(pkg_parts[:base_len])
+                resolved = f"{prefix}.{node.module}" if (prefix and node.module) else (node.module or prefix)
+            else:
+                resolved = node.module or ""
+            if resolved:
+                found.append((node.lineno, resolved))
     return found
+
+
+def _package_for_file(py_file: Path) -> str:
+    rel = py_file.relative_to(REPO_ROOT / "src")
+    return ".".join(rel.parts[:-1])
 
 
 def test_core_packages_have_no_forbidden_imports() -> None:
@@ -43,7 +56,8 @@ def test_core_packages_have_no_forbidden_imports() -> None:
         if not sub_dir.exists():
             continue
         for py_file in sorted(sub_dir.rglob("*.py")):
-            for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8")):
+            pkg = _package_for_file(py_file)
+            for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8"), package=pkg):
                 if any(mod == bad or mod.startswith(bad + ".") for bad in FORBIDDEN_CORE_IMPORTS):
                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: imports {mod}")
     assert violations == [], "Core architectural boundary violations:\n" + "\n".join(violations)
@@ -61,7 +75,8 @@ def test_kernel_never_imports_concrete_market_profiles() -> None:
         if not sub_dir.exists():
             continue
         for py_file in sorted(sub_dir.rglob("*.py")):
-            for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8")):
+            pkg = _package_for_file(py_file)
+            for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8"), package=pkg):
                 if mod == "null_alpha.profiles" or any(
                     mod == bad or mod.startswith(bad + ".") for bad in forbidden_concrete
                 ):
@@ -72,7 +87,8 @@ def test_kernel_never_imports_concrete_market_profiles() -> None:
 def test_contracts_package_has_zero_heavy_numerical_dependencies() -> None:
     violations: list[str] = []
     for py_file in sorted((PKG_ROOT / "contracts").rglob("*.py")):
-        for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8")):
+        pkg = _package_for_file(py_file)
+        for lineno, mod in _extract_imports(py_file.read_text(encoding="utf-8"), package=pkg):
             if any(mod == bad or mod.startswith(bad + ".") for bad in ("polars", "duckdb", "arch", "numba", "scipy")):
                 violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: imports {mod}")
     assert violations == []

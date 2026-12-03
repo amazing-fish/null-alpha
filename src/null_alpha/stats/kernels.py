@@ -234,16 +234,19 @@ def numba_fast_quantile_excess_returns(
 
     for t in range(T):
         cnt = 0
+        all_cnt = 0
         all_sum = 0.0
         for j in range(N):
-            s = signal_mat[t, j]
             r = fwd_ret_mat[t, j]
-            if not math.isnan(s) and not math.isnan(r):
-                vals[cnt] = s
-                rets[cnt] = r
+            if not math.isnan(r):
                 all_sum += r
-                cnt += 1
-        if cnt < 5:
+                all_cnt += 1
+                s = signal_mat[t, j]
+                if not math.isnan(s):
+                    vals[cnt] = s
+                    rets[cnt] = r
+                    cnt += 1
+        if cnt < 5 or all_cnt == 0:
             ex_rets[t] = 0.0
             continue
         k = max(1, int(cnt * top_frac))
@@ -251,5 +254,5 @@ def numba_fast_quantile_excess_returns(
         top_sum = 0.0
         for i in range(k):
             top_sum += rets[order[cnt - 1 - i]]
-        ex_rets[t] = (top_sum / k) - (all_sum / cnt)
+        ex_rets[t] = (top_sum / k) - (all_sum / all_cnt)
     return ex_rets

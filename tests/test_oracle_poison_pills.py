@@ -222,10 +222,12 @@ def test_poison_pill_one_line_limit_up_buy_blocked_and_carried_over(tmp_path: Pa
     )
 
     profile = CNAMainboardProfile()
+    # Use rebalance_freq=2 with t_signal_idx=20 (t_limit_up_date=21 -> (21-1)%2==0 is scheduled rebalance,
+    # t_unseal_date=22 -> (22-1)%2==1 is NOT a scheduled rebalance!) to prove true blocked-order carryover!
     g2 = run_gate2_execution(
         snap,
         norm_panel,
-        config=ExecutionConfig.from_profile(profile, signal_col="factor_raw", n_quantiles=5),
+        config=ExecutionConfig.from_profile(profile, signal_col="factor_raw", n_quantiles=5, rebalance_freq=2),
         market_profile=profile,
     )
 
@@ -236,6 +238,43 @@ def test_poison_pill_one_line_limit_up_buy_blocked_and_carried_over(tmp_path: Pa
     # On the one-line limit-up day, target_asset MUST NOT be bought (weight strictly 0.0)
     assert g2.long_eod_weights[d_lim_pos, a_pos] == 0.0, "Phantom limit-up buy fill detected!"
     assert g2.result.metrics["blocked_buys_long"] >= 1
-    # Once unsealed the next day, the carried-over target order executes cleanly!
+    # On the next day (non-rebalance day!), the carried-over pending order executes once unsealed!
     assert g2.long_eod_weights[d_unseal_pos, a_pos] > 0.05
     assert g2.max_accounting_err < 1e-12
+
+
+def test_review_regressions_duplicate_keys_target_spa_and_immutable_overwrite(tmp_path: Path) -> None:
+    """Regression coverage for CodeRabbit Round 1 fixes."""
+    import numpy as np
+    import pytest
+
+    from null_alpha.pit.view import evaluate_factor_panel
+    from null_alpha.stats.multiple_testing import run_hansen_spa
+
+    snap_dir = tmp_path / "immut_snap"
+    snap, _ = generate_synthetic_snapshot(snap_dir, SyntheticConfig(n_assets=30, n_days=40, seed=71))
+
+    # 1. Default overwrite=False refuses silent replacement
+    with pytest.raises(FileExistsError):
+        generate_synthetic_snapshot(snap_dir, SyntheticConfig(n_assets=30, n_days=40, seed=72))
+
+    # 2. Duplicate (trade_date, asset_id) factor rows rejected
+    def dup_factor_fn(view: PITPanelView, params: dict[str, Any]) -> pl.DataFrame:
+        p = view.bars_daily.select(["trade_date", "asset_id"]).with_columns(pl.lit(1.0).alias("factor_value"))
+        return pl.concat([p, p.head(3)])
+
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate_factor_panel(FactorSpec(name="dup_fac", fn=dup_factor_fn), PITPanelView(snap))
+
+    # 3. Strong prior trial in SPA matrix MUST NOT rescue a weak/noise current factor (target_col=0)
+    rng = np.random.default_rng(707)
+    weak_current = rng.normal(-0.0005, 0.01, size=200)
+    strong_prior = rng.normal(0.006, 0.01, size=200)
+    spa = run_hansen_spa(np.column_stack([weak_current, strong_prior]), target_col=0, n_bootstrap=300, seed=42)
+    assert spa.pvalue_consistent < 0.05  # global family has a winner
+    assert spa.pvalue_target_model > 0.30  # noisy current factor is NOT rescued!
+
+    neg_current = weak_current - float(np.mean(weak_current)) - 1e-4
+    spa_neg = run_hansen_spa(np.column_stack([neg_current, strong_prior]), target_col=0, n_bootstrap=300, seed=42)
+    assert spa_neg.pvalue_consistent < 0.05
+    assert spa_neg.pvalue_target_model == 1.0

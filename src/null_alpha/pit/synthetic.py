@@ -467,7 +467,7 @@ def generate_synthetic_snapshot(
     root_dir: Path,
     cfg: SyntheticConfig | None = None,
     *,
-    overwrite: bool = True,
+    overwrite: bool = False,
 ) -> tuple[PITSnapshot, SyntheticMarketBundle]:
     """Generate and persist a verified immutable synthetic PIT snapshot."""
     cfg = cfg or SyntheticConfig()

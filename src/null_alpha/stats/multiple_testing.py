@@ -28,6 +28,7 @@ class SPAResult:
     pvalue_consistent: float
     pvalue_lower: float
     pvalue_upper_wrc: float
+    pvalue_target_model: float
     n_models: int
     n_obs: int
     block_size: int
@@ -38,6 +39,7 @@ class SPAResult:
             "pvalue_consistent": self.pvalue_consistent,
             "pvalue_lower": self.pvalue_lower,
             "pvalue_upper_wrc": self.pvalue_upper_wrc,
+            "pvalue_target_model": self.pvalue_target_model,
             "n_models": self.n_models,
             "n_obs": self.n_obs,
             "block_size": self.block_size,
@@ -73,6 +75,7 @@ def run_hansen_spa(
     candidate_returns: np.ndarray,
     *,
     benchmark_returns: np.ndarray | None = None,
+    target_col: int = 0,
     block_size: int | None = None,
     n_bootstrap: int = 500,
     seed: int = 42,
@@ -80,8 +83,8 @@ def run_hansen_spa(
     """Run Hansen SPA & White's Reality Check using ``arch.bootstrap.SPA``.
 
     ``candidate_returns`` has shape ``(T,)`` or ``(T, M)`` where larger return is better.
-    ``arch.bootstrap.SPA`` minimizes loss, so we pass ``benchmark_loss = -benchmark`` and
-    ``model_losses = -candidate_returns`` so positive excess return = smaller loss.
+    Returns both the global family SPA p-values AND ``pvalue_target_model`` testing whether
+    the audited candidate at ``target_col`` beats the benchmark after family adjustment.
     """
     models = np.asarray(candidate_returns, dtype=np.float64)
     if models.ndim == 1:
@@ -99,31 +102,31 @@ def run_hansen_spa(
     bench = bench[valid_rows]
     models = models[valid_rows]
     n_obs = int(bench.size)
-    if n_obs < 10 or M < 1:
+    if n_obs < 10 or M < 1 or not (0 <= target_col < M):
         return SPAResult(
             pvalue_consistent=1.0,
             pvalue_lower=1.0,
             pvalue_upper_wrc=1.0,
+            pvalue_target_model=1.0,
             n_models=M,
             n_obs=n_obs,
             block_size=1,
             n_bootstrap=n_bootstrap,
         )
 
-    # Check if all columns have non-positive mean excess return -> fail-closed p = 1.0
     excess = models - bench.reshape(-1, 1)
     if float(np.max(np.mean(excess, axis=0))) <= 0.0:
         return SPAResult(
             pvalue_consistent=1.0,
             pvalue_lower=1.0,
             pvalue_upper_wrc=1.0,
+            pvalue_target_model=1.0,
             n_models=M,
             n_obs=n_obs,
             block_size=1,
             n_bootstrap=n_bootstrap,
         )
 
-    # Drop degenerate zero-variance columns (if all degenerate, fail-closed)
     stds = np.std(excess, axis=0)
     keep = stds > 1e-12
     if not np.any(keep):
@@ -131,13 +134,14 @@ def run_hansen_spa(
             pvalue_consistent=1.0,
             pvalue_lower=1.0,
             pvalue_upper_wrc=1.0,
+            pvalue_target_model=1.0,
             n_models=M,
             n_obs=n_obs,
             block_size=1,
             n_bootstrap=n_bootstrap,
         )
-    models_clean = models[:, keep]
 
+    models_clean = models[:, keep]
     b_size = block_size if block_size is not None else max(2, round(n_obs ** (1.0 / 3.0)))
     rng = np.random.default_rng(seed)
     spa = SPA(
@@ -151,10 +155,33 @@ def run_hansen_spa(
     )
     spa.compute()
     pvals = spa.pvalues
+    p_consistent = float(pvals["consistent"])
+
+    # Compute target-model family-adjusted p-value so a strong prior trial cannot rescue a weak current factor
+    target_excess = excess[:, target_col]
+    target_mean = float(np.mean(target_excess))
+    target_std = float(np.std(target_excess, ddof=1))
+    if not keep[target_col] or target_mean <= 0.0 or target_std <= 1e-12:
+        p_target = 1.0
+    else:
+        obs_t = target_mean / (target_std / math.sqrt(n_obs))
+        # Recentered family excess matrix under H0 (mean 0 per model) resampled via StationaryBootstrap
+        fam_excess = excess[:, keep]
+        fam_centered = fam_excess - np.mean(fam_excess, axis=0, keepdims=True)
+        fam_se = np.std(fam_excess, axis=0, ddof=1) / math.sqrt(n_obs)
+        bs = StationaryBootstrap(b_size, fam_centered, seed=np.random.default_rng(seed + 101))
+        ge_cnt = 0
+        for (boot_mat,), _ in bs.bootstrap(n_bootstrap):
+            boot_max_t = float(np.max(np.mean(boot_mat, axis=0) / np.maximum(fam_se, 1e-12)))
+            if boot_max_t >= obs_t - 1e-12:
+                ge_cnt += 1
+        p_target = max(p_consistent, float((1.0 + ge_cnt) / (1.0 + n_bootstrap)))
+
     return SPAResult(
-        pvalue_consistent=float(pvals["consistent"]),
+        pvalue_consistent=p_consistent,
         pvalue_lower=float(pvals["lower"]),
         pvalue_upper_wrc=float(pvals["upper"]),
+        pvalue_target_model=float(min(1.0, p_target)),
         n_models=int(models_clean.shape[1]),
         n_obs=n_obs,
         block_size=b_size,
