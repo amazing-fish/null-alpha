@@ -81,7 +81,13 @@ def _apply_params_override(spec: FactorSpec, params_override: Mapping[str, Any] 
 def _split_plugin_spec(spec_str: str) -> tuple[str, str | None]:
     """Split 'path/to/file.py:attr' or 'pkg.mod:attr' safely (preserving Windows drive prefixes)."""
     idx = spec_str.rfind(":")
-    if idx == -1 or (idx == 1 and spec_str[0].isalpha()):
+    is_win_drive = (
+        idx == 1
+        and spec_str[0].isalpha()
+        and len(spec_str) > 2
+        and spec_str[2] in ("\\", "/")
+    )
+    if idx == -1 or is_win_drive:
         return spec_str, None
     target, attr = spec_str[:idx].strip(), spec_str[idx + 1 :].strip()
     if not attr:

@@ -49,6 +49,12 @@ def _guard_output_paths(
 ) -> None:
     snap_resolved = snapshot_dir.expanduser().resolve()
     ledger_resolved = ledger_path.expanduser().resolve() if ledger_path is not None else None
+    if ledger_resolved is not None and (
+        ledger_resolved == snap_resolved or snap_resolved in ledger_resolved.parents
+    ):
+        raise ValueError(
+            f"Trial ledger path {ledger_path} must not reside inside verified snapshot directory {snapshot_dir}"
+        )
     for out in outputs:
         if out is None:
             continue

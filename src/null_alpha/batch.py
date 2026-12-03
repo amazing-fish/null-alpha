@@ -273,9 +273,13 @@ def run_batch_audit(
     ledger_path = trial_ledger_path if trial_ledger_path is not None else (out_dir / "trials.jsonl")
     stems = _allocate_unique_stems(factors)
 
-    # Pre-validate every output file against snapshot root and effective TrialLedger before writing
+    # Pre-validate every output file and ledger path against snapshot root before writing
     snap_resolved = snapshot.root_dir.expanduser().resolve()
     ledger_resolved = ledger_path.expanduser().resolve()
+    if ledger_resolved == snap_resolved or snap_resolved in ledger_resolved.parents:
+        raise ValueError(
+            f"Trial ledger path {ledger_path} must not reside inside verified snapshot directory {snapshot.root_dir}"
+        )
     planned_outputs = [out_dir / "batch_summary.json", out_dir / "batch_scoreboard.html"]
     for stem in stems:
         planned_outputs.append(out_dir / f"{stem}_audit.json")

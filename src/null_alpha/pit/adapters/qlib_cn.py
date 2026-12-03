@@ -9,7 +9,6 @@ import datetime as dt
 import hashlib
 import json
 import re
-import shutil
 import tarfile
 import tempfile
 from dataclasses import dataclass
@@ -127,21 +126,20 @@ def verify_qlib_archive(archive_path: Path, manifest_path: Path) -> dict[str, An
 
 
 def extract_qlib_archive(archive_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a Qlib .tar.gz archive into a clean directory and return its data root."""
+    """Safely extract a Qlib .tar.gz archive into a fresh adapter-owned staging subdirectory."""
     archive_path = Path(archive_path)
     dest_dir = Path(dest_dir)
-    if dest_dir.exists():
-        shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="null_alpha_qlib_", dir=dest_dir))
     with tarfile.open(archive_path, "r:gz") as tf:
-        tf.extractall(dest_dir, filter="data")
-    if (dest_dir / "calendars").is_dir() and (dest_dir / "features").is_dir():
-        return dest_dir
-    nested = dest_dir / "qlib_bin"
+        tf.extractall(staging, filter="data")
+    if (staging / "calendars").is_dir() and (staging / "features").is_dir():
+        return staging
+    nested = staging / "qlib_bin"
     if (nested / "calendars").is_dir() and (nested / "features").is_dir():
         return nested
     raise FileNotFoundError(
-        f"Extracted archive at {dest_dir} does not contain expected 'calendars/' and 'features/' directories"
+        f"Extracted archive at {staging} does not contain expected 'calendars/' and 'features/' directories"
     )
 
 
@@ -582,6 +580,17 @@ def ingest_qlib_cn_snapshot(
     """Convert a Qlib CN directory or .tar.gz archive into a sealed SHA-256 PITSnapshot."""
     cfg = config or QlibIngestConfig()
     src = Path(qlib_source)
+    out_dir = Path(snapshot_out_dir)
+    if (out_dir / "manifest.json").exists() and not overwrite:
+        raise FileExistsError(f"Snapshot manifest already exists at {out_dir / 'manifest.json'}")
+    if extract_dir is not None:
+        ext_res = Path(extract_dir).expanduser().resolve()
+        out_res = out_dir.expanduser().resolve()
+        if ext_res == out_res or out_res in ext_res.parents or ext_res in out_res.parents:
+            raise ValueError(
+                f"extract_dir ({extract_dir}) must not overlap with snapshot_out_dir ({snapshot_out_dir})"
+            )
+
     archive_info: dict[str, Any] = {}
     adapter = QlibBinCNAdapter(cfg)
 

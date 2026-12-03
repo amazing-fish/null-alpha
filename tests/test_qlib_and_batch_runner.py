@@ -301,21 +301,27 @@ def test_round1_review_regressions(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="archive_sha256"):
         verify_qlib_archive(archive_path, bad_manifest)
 
-    # 2. extract_qlib_archive removes stale files from prior extraction
+    # 2. extract_qlib_archive isolates extraction in a fresh staging subdir without deleting user files
     ext_dir = tmp_path / "clean_ext"
-    stale = ext_dir / "qlib_bin" / "stale_marker.txt"
-    stale.parent.mkdir(parents=True, exist_ok=True)
-    stale.write_text("stale", encoding="utf-8")
-    extract_qlib_archive(archive_path, ext_dir)
-    assert not stale.exists()
+    user_file = ext_dir / "keep_me.txt"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    user_file.write_text("user-owned", encoding="utf-8")
+    extracted_root = extract_qlib_archive(archive_path, ext_dir)
+    assert user_file.exists()
+    assert not (extracted_root / "keep_me.txt").exists()
 
-    # 3. ingest_qlib_cn_snapshot persists non-synthetic source_kind
+    # 3. ingest_qlib_cn_snapshot persists non-synthetic source_kind and rejects extract_dir overlap
+    snap_out = tmp_path / "real_snap"
     snap = ingest_qlib_cn_snapshot(
         archive_path,
-        tmp_path / "real_snap",
+        snap_out,
         config=QlibIngestConfig(mainboard_only=True, min_valid_bars=20),
     )
     assert snap.manifest["source_kind"] == "qlib_cn"
+    with pytest.raises(FileExistsError):
+        ingest_qlib_cn_snapshot(archive_path, snap_out, extract_dir=snap_out, overwrite=False)
+    with pytest.raises(ValueError, match="overlap"):
+        ingest_qlib_cn_snapshot(archive_path, tmp_path / "snap_overlap", extract_dir=tmp_path / "snap_overlap")
 
     # 4. _apply_params_override preserves direction=-1 and param_grid=None
     dummy_fn = ALL_BUILTIN_ZOO["rev21"].fn
@@ -325,9 +331,10 @@ def test_round1_review_regressions(tmp_path: Path) -> None:
     assert updated.param_grid is None
     assert updated.params["a"] == 2
 
-    # 5. _split_plugin_spec preserves Windows drive paths without symbol
+    # 5. _split_plugin_spec preserves Windows drive paths AND single-char module specs
     assert _split_plugin_spec(r"C:\factors.py") == (r"C:\factors.py", None)
     assert _split_plugin_spec(r"C:\factors.py:MY_SPEC") == (r"C:\factors.py", "MY_SPEC")
+    assert _split_plugin_spec("x:FACTOR") == ("x", "FACTOR")
 
     # 6. _allocate_unique_stems prevents collisions for 'a', 'a_2', 'a!'
     stems = _allocate_unique_stems(
@@ -339,4 +346,13 @@ def test_round1_review_regressions(tmp_path: Path) -> None:
     )
     assert len(set(stems)) == 3
     assert stems == ["a", "a_2", "a_3"]
+
+    # 7. TrialLedger inside snapshot directory is rejected before writing
+    with pytest.raises(ValueError, match="verified snapshot directory"):
+        run_batch_audit(
+            snap,
+            [ALL_BUILTIN_ZOO["rev21"]],
+            tmp_path / "safe_out",
+            trial_ledger_path=snap_out / "trials.jsonl",
+        )
 
