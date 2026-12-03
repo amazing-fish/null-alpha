@@ -41,6 +41,9 @@ def _extract_imports(source: str, *, package: str) -> list[tuple[int, str]]:
                 resolved = node.module or ""
             if resolved:
                 found.append((node.lineno, resolved))
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.append((node.lineno, f"{resolved}.{alias.name}"))
     return found
 
 

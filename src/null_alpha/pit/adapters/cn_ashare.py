@@ -26,14 +26,16 @@ class Default5mAggregator:
         if missing:
             raise ValueError(f"bars_5m missing columns: {sorted(missing)}")
 
+        norm_time = (
+            pl.when(pl.col("bar_time").cast(pl.Utf8).str.len_chars() == 5)
+            .then(pl.col("bar_time").cast(pl.Utf8) + pl.lit(":00"))
+            .otherwise(pl.col("bar_time").cast(pl.Utf8))
+        )
         ordered = bars_5m.sort(["asset_id", "trade_date", "bar_time"]).with_columns(
             (pl.col("close") / pl.col("close").shift(1).over(["asset_id", "trade_date"]) - 1.0)
             .pow(2)
             .alias("_ret_sq"),
-            (
-                (pl.col("bar_time").cast(pl.Utf8) >= "09:30")
-                & (pl.col("bar_time").cast(pl.Utf8) <= "10:00")
-            ).alias("_in_open30"),
+            ((norm_time >= "09:30:00") & (norm_time <= "10:00:00")).alias("_in_open30"),
         )
         return ordered.group_by(["trade_date", "asset_id"]).agg(
             pl.when(pl.col("volume").filter(pl.col("_in_open30")).sum() > 0.0)

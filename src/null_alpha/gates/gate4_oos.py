@@ -109,11 +109,12 @@ def run_gate4_oos_audit(
     full_panel = full_view.panel(with_adjusted_prices=True)
     raw_factor = evaluate_factor_panel(factor, full_view)
 
-    # Probe causality across the full timeline (catches OOS-only lookahead branches)
+    # Probe causality strictly inside the OOS Lockbox window (catches OOS-only lookahead branches)
     oos_causal = check_causal_invariance(
         snapshot,
         factor,
         as_of_end=full_end,
+        probe_start=oos_start,
         full_factor_df=raw_factor,
         n_probes=3,
         tol=thresholds.g1_causal_tol,

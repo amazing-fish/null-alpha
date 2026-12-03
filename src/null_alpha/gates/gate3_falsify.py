@@ -188,10 +188,13 @@ def run_2d_parameter_ablation(
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
     )
+    if tradable_keys is not None:
+        fwd = fwd.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
-    ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
-    fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
-    ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
+    if fwd.height > 0:
+        ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
+        fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
+        ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
 
     n1, n2 = len(p1_vals), len(p2_vals)
     sharpe_grid = [[0.0 for _ in range(n2)] for _ in range(n1)]
@@ -323,34 +326,39 @@ def run_gate3_falsify(
     from null_alpha.contracts.canonical import canonical_json
 
     prior_cols: list[np.ndarray] = []
-    prior_sharpes_period: list[float] = []
+    sharpe_by_config: dict[tuple[str, str], float] = {}
     distinct_configs: set[tuple[str, str]] = {(factor.name, canonical_json(factor.params))}
     if trial_ledger is not None:
         entries = trial_ledger.snapshot_trials(snapshot.manifest_sha256)
         for e in entries:
-            distinct_configs.add((e.factor_name, canonical_json(e.factor_params)))
+            cfg_key = (e.factor_name, canonical_json(e.factor_params))
+            distinct_configs.add(cfg_key)
             if len(e.is_returns) == net_r.size:
                 prior_cols.append(np.asarray(e.is_returns, dtype=np.float64))
             if math.isfinite(e.is_sharpe):
-                prior_sharpes_period.append(e.is_sharpe / math.sqrt(ann_days))
+                sharpe_by_config[cfg_key] = e.is_sharpe / math.sqrt(ann_days)
 
     grid_cols: list[np.ndarray] = []
+    grid_keys: list[tuple[str, str]] = []
     if ablation is not None and ablation.returns_matrix.shape[1] >= 2:
-        # Track distinct searched parameter configurations in the ablation grid
         axes = ablation.axis_values
         pnames = ablation.param_names
         if len(pnames) == 1:
             for v1 in axes[0]:
                 cfg_p = dict(factor.params)
                 cfg_p[pnames[0]] = v1
-                distinct_configs.add((factor.name, canonical_json(cfg_p)))
+                gk = (factor.name, canonical_json(cfg_p))
+                distinct_configs.add(gk)
+                grid_keys.append(gk)
         elif len(pnames) == 2:
             for v1 in axes[0]:
                 for v2 in axes[1]:
                     cfg_p = dict(factor.params)
                     cfg_p[pnames[0]] = v1
                     cfg_p[pnames[1]] = v2
-                    distinct_configs.add((factor.name, canonical_json(cfg_p)))
+                    gk = (factor.name, canonical_json(cfg_p))
+                    distinct_configs.add(gk)
+                    grid_keys.append(gk)
 
         T_grid = ablation.returns_matrix.shape[0]
         for k in range(ablation.returns_matrix.shape[1]):
@@ -389,13 +397,14 @@ def run_gate3_falsify(
         for k in range(ablation.returns_matrix.shape[1]):
             col = ablation.returns_matrix[:, k]
             sd = float(np.std(col, ddof=1)) if col.size > 2 else 0.0
-            if sd > 1e-12:
-                prior_sharpes_period.append(float(np.mean(col) / sd))
+            if sd > 1e-12 and k < len(grid_keys):
+                sharpe_by_config.setdefault(grid_keys[k], float(np.mean(col) / sd))
 
+    dedup_sharpes = list(sharpe_by_config.values())
     dsr_res: DSRResult = compute_deflated_sharpe_ratio(
         net_r,
         n_trials=m_trials,
-        trial_sharpes_period=(np.asarray(prior_sharpes_period) if len(prior_sharpes_period) >= 2 else None),
+        trial_sharpes_period=(np.asarray(dedup_sharpes) if len(dedup_sharpes) >= 2 else None),
         ann_factor=ann_days,
     )
 

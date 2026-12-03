@@ -74,15 +74,12 @@ def check_causal_invariance(
     factor: FactorSpec,
     *,
     as_of_end: dt.date | None = None,
+    probe_start: dt.date | None = None,
     full_factor_df: pl.DataFrame | None = None,
     n_probes: int = 5,
     tol: float = 1e-12,
 ) -> CausalCheckResult:
-    """Verify ``factor(data[:t])[t] == factor(data[:T])[t]`` across multiple probe dates.
-
-    Catches 1-bar lookahead (e.g. ``shift(-1)``), full-sample normalization, and future
-    delisting/survivorship filters with 100% precision.
-    """
+    """Verify ``factor(data[:t])[t] == factor(data[:T])[t]`` across multiple sampled probe dates."""
     end_date = as_of_end if as_of_end is not None else snapshot.is_end_date
     dates = [d for d in snapshot.trade_dates if d <= end_date]
     if len(dates) < 10:
@@ -100,9 +97,17 @@ def check_causal_invariance(
         full_view = PITPanelView(snapshot, as_of_date=end_date)
         full_factor_df = evaluate_factor_panel(factor, full_view)
 
-    # Pick interior probe dates (never the very last date, so 1-bar future leakage is always exposed)
-    quantiles = np.linspace(0.35, 0.92, max(1, n_probes))
-    probe_indices = sorted({min(len(dates) - 2, max(2, round(q * (len(dates) - 1)))) for q in quantiles})
+    # Pick interior probe dates (never the very last date, so 1-bar future leakage is exposed)
+    if probe_start is not None:
+        cand_indices = [i for i, d in enumerate(dates[:-1]) if d >= probe_start]
+        if cand_indices:
+            pos = np.linspace(0, len(cand_indices) - 1, max(1, min(n_probes, len(cand_indices))))
+            probe_indices = sorted({cand_indices[round(p)] for p in pos})
+        else:
+            probe_indices = [len(dates) - 2]
+    else:
+        quantiles = np.linspace(0.35, 0.92, max(1, n_probes))
+        probe_indices = sorted({min(len(dates) - 2, max(2, round(q * (len(dates) - 1)))) for q in quantiles})
     probe_dates = [dates[i] for i in probe_indices]
 
     max_diff = 0.0

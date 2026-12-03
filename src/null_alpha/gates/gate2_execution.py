@@ -138,6 +138,8 @@ class LegSimulationResult:
     blocked_buys: int
     blocked_sells: int
     asset_pnl: dict[str, float]
+    asset_gross_pnl: dict[str, float]
+    asset_cost: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -236,9 +238,8 @@ def _build_market_cube(
     )
     enriched = panel.sort(["asset_id", "trade_date"]).with_columns(
         pl.col("daily_ret")
-        .shift(1)
-        .over("asset_id")
         .rolling_std(window_size=20, min_samples=5)
+        .shift(1)
         .over("asset_id")
         .fill_null(0.02)
         .alias("sigma_20d_lag1"),
@@ -255,7 +256,7 @@ def _build_market_cube(
             & pl.col("limit_pct").is_not_null()
             & (pl.col("limit_pct") > 0.0)
         )
-        .then((pl.col("prev_close") * (1.0 + pl.col("limit_pct"))).round(4))
+        .then((pl.col("prev_close") * (1.0 + pl.col("limit_pct"))).round(2))
         .otherwise(None)
         .alias("_eff_limit_up"),
         pl.when(pl.col("limit_down_price").is_not_null())
@@ -266,7 +267,7 @@ def _build_market_cube(
             & pl.col("limit_pct").is_not_null()
             & (pl.col("limit_pct") > 0.0)
         )
-        .then((pl.col("prev_close") * (1.0 - pl.col("limit_pct"))).round(4))
+        .then((pl.col("prev_close") * (1.0 - pl.col("limit_pct"))).round(2))
         .otherwise(None)
         .alias("_eff_limit_down"),
         trad_col,
@@ -358,6 +359,8 @@ def _simulate_weight_schedule(
     imp_costs = np.zeros(T, dtype=np.float64)
     turnovers = np.zeros(T, dtype=np.float64)
     asset_pnl = np.zeros(N, dtype=np.float64)
+    asset_gross_pnl = np.zeros(N, dtype=np.float64)
+    asset_cost_acc = np.zeros(N, dtype=np.float64)
 
     max_w_err = 0.0
     blocked_buys = 0
@@ -389,7 +392,7 @@ def _simulate_weight_schedule(
         w_pre = (w_eod * (1.0 + r_on)) / m_on
         w_cash_pre = w_cash / m_on
 
-        # 3. Scheduled rebalance OR carryover retry of previously blocked orders
+        # 3. Scheduled rebalance OR carryover retry of previously blocked/cash-scaled orders
         do_rebal = ((t - 1) % max(cfg.rebalance_freq, 1)) == 0
         has_retry = (not do_rebal) and bool(np.any(pending_mask))
         if do_rebal or has_retry:
@@ -410,11 +413,12 @@ def _simulate_weight_schedule(
                 else:
                     can_buy = base_tradable & (~np.isfinite(lim_up[t]) | (raw_exec[t] < lim_up[t] - eps))
                     can_sell = base_tradable & (~np.isfinite(lim_dn[t]) | (raw_exec[t] > lim_dn[t] + eps))
-                # Enforce execution-day PIT eligibility (e.g., newly ST on day t) on NEW buys; sells remain allowed
-                can_buy = can_buy & pit_tradable[t]
             else:
                 can_buy = base_tradable
                 can_sell = base_tradable
+
+            # Execution-day PIT eligibility (e.g., newly ST on day t) always gates NEW buys; sells remain allowed
+            can_buy = can_buy & pit_tradable[t]
 
             want_buy = desired > 1e-12
             want_sell = desired < -1e-12
@@ -423,21 +427,23 @@ def _simulate_weight_schedule(
             blocked_buys += int(np.sum(blocked_buy_mask))
             blocked_sells += int(np.sum(blocked_sell_mask))
 
-            # Persist blocked orders for retry on subsequent execution days until filled or next rebalance
-            still_blocked = blocked_buy_mask | blocked_sell_mask
-            pending_mask = still_blocked
-            pending_target = np.where(still_blocked, w_tgt, 0.0)
-
             fills = np.where(want_buy & can_buy, desired, np.where(want_sell & can_sell, desired, 0.0))
 
             buys = np.maximum(fills, 0.0)
             sells = np.maximum(-fills, 0.0)
             avail_cash = w_cash_pre + float(np.sum(sells))
             total_buy = float(np.sum(buys))
+            cash_scaled_buy = np.zeros(N, dtype=bool)
             if total_buy > avail_cash + 1e-12 and total_buy > 0.0:
                 scale = max(0.0, avail_cash / total_buy)
                 buys *= scale
                 fills = buys - sells
+                cash_scaled_buy = want_buy & can_buy & (buys < desired - 1e-12)
+
+            # Persist quote-blocked AND cash-scaled unfilled orders for carryover retry
+            still_blocked = blocked_buy_mask | blocked_sell_mask | cash_scaled_buy
+            pending_mask = still_blocked
+            pending_target = np.where(still_blocked, w_tgt, 0.0)
         else:
             fills = np.zeros(N, dtype=np.float64)
             buys = np.zeros(N, dtype=np.float64)
@@ -486,10 +492,12 @@ def _simulate_weight_schedule(
         gross_ret = m_on * m_intra - 1.0
         net_ret = m_on * (1.0 - total_cost) * m_intra - 1.0
 
-        # Exact stock-level NET PnL attribution (gross contribution minus per-asset fees & impact)
-        asset_cost_vec = exp_cost_vec + imp_cost_vec
-        contrib = w_eod * r_on + m_on * (w_post * r_intra - asset_cost_vec * m_intra)
-        asset_pnl += contrib
+        # Track gross contribution and realized cost per asset separately for exact LO & LS net attribution
+        gross_contrib = w_eod * r_on + m_on * w_post * r_intra
+        cost_contrib = m_on * (exp_cost_vec + imp_cost_vec) * m_intra
+        asset_gross_pnl += gross_contrib
+        asset_cost_acc += cost_contrib
+        asset_pnl += gross_contrib - cost_contrib
 
         gross_rets[t] = gross_ret
         net_rets[t] = net_ret
@@ -525,6 +533,8 @@ def _simulate_weight_schedule(
         blocked_buys=blocked_buys,
         blocked_sells=blocked_sells,
         asset_pnl={assets[i]: float(asset_pnl[i]) for i in range(N)},
+        asset_gross_pnl={assets[i]: float(asset_gross_pnl[i]) for i in range(N)},
+        asset_cost={assets[i]: float(asset_cost_acc[i]) for i in range(N)},
     )
 
 
@@ -657,7 +667,13 @@ def run_gate2_execution(
         primary_gross = ls_gross
         primary_net = ls_net
         primary_asset_items = [
-            (aid, float(long_sim.asset_pnl.get(aid, 0.0) - short_sim.asset_pnl.get(aid, 0.0)))
+            (
+                aid,
+                float(
+                    (long_sim.asset_gross_pnl.get(aid, 0.0) - short_sim.asset_gross_pnl.get(aid, 0.0))
+                    - (long_sim.asset_cost.get(aid, 0.0) + short_sim.asset_cost.get(aid, 0.0))
+                ),
+            )
             for aid in assets
         ]
         primary_cost_series = ls_cost
