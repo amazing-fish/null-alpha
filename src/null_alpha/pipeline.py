@@ -108,6 +108,7 @@ def run_falsification_pipeline(
                     g2.primary_net_returns,
                     as_of_end=snapshot.is_end_date,
                     signal_col=exec_cfg.signal_col,
+                    rebalance_freq=exec_cfg.rebalance_freq,
                     trial_ledger=ledger,
                     market_profile=m_profile,
                     config=cfg.gate3_config,

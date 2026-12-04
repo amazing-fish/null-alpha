@@ -36,6 +36,11 @@ from null_alpha.stats.multiple_testing import (
     run_hansen_spa,
     stationary_bootstrap_sharpe_ci,
 )
+from null_alpha.stats.neutralize import (
+    STYLE_COLUMNS,
+    compute_pit_style_exposures,
+    neutralize_factor_panel,
+)
 
 __all__ = [
     "Ablation2DResult",
@@ -70,6 +75,8 @@ class Ablation2DResult:
     plateau_survival_rate: float
     cliff_ratio: float
     returns_matrix: np.ndarray  # shape (T, K)
+    rebalance_freq: int = 1
+    signal_col: str = "factor_ortho"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +89,8 @@ class Ablation2DResult:
             "plateau_survival_rate": self.plateau_survival_rate,
             "cliff_ratio": self.cliff_ratio,
             "n_grid_points": int(self.returns_matrix.shape[1]),
+            "rebalance_freq": int(self.rebalance_freq),
+            "signal_col": self.signal_col,
         }
 
 
@@ -141,9 +150,17 @@ def run_2d_parameter_ablation(
     factor: FactorSpec,
     *,
     top_frac: float = 0.20,
+    rebalance_freq: int = 1,
+    signal_col: str = "factor_ortho",
     market_profile: MarketProfile | None = None,
 ) -> Ablation2DResult | None:
     """Evaluate 1D or 2D parameter grid via Numba kernel to detect plateau vs needle-cliff overfitting."""
+    if rebalance_freq < 1:
+        raise ValueError(f"rebalance_freq must be >= 1, got {rebalance_freq}")
+    if signal_col not in ("factor_raw", "factor_neutral", "factor_ortho"):
+        raise ValueError(
+            f"Unsupported signal_col {signal_col!r}; expected 'factor_raw', 'factor_neutral', or 'factor_ortho'"
+        )
     if not factor.param_grid:
         return None
     items = list(factor.param_grid.items())[:2]
@@ -165,11 +182,22 @@ def run_2d_parameter_ablation(
         tradable_keys = panel.filter(market_profile.filter_tradable_pit_expr()).select(
             ["trade_date", "asset_id"]
         )
+        style_cols = market_profile.style_columns
+        ind_col = market_profile.industry_col
         ann_days = market_profile.annualization_days
         use_lo_excess = market_profile.execution_rule.primary_perspective == "long_only_excess"
     else:
+        style_cols = STYLE_COLUMNS
+        ind_col = "industry_l1"
         ann_days = 252.0
         use_lo_excess = False
+
+    # Pre-compute PIT style exposures once outside the grid loop when neutralizing variants
+    style_df: pl.DataFrame | None = None
+    if signal_col in ("factor_neutral", "factor_ortho"):
+        style_df = compute_pit_style_exposures(panel)
+        if tradable_keys is not None:
+            style_df = style_df.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
 
     dates = panel["trade_date"].unique().sort().to_list()
     assets = panel["asset_id"].unique().sort().to_list()
@@ -206,19 +234,28 @@ def run_2d_parameter_ablation(
             fac_df = evaluate_factor_panel(factor, view, params_override=override)
             if tradable_keys is not None:
                 fac_df = fac_df.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
+            if style_df is not None:
+                sig_df = neutralize_factor_panel(
+                    fac_df, style_df, style_columns=style_cols, industry_col=ind_col
+                )
+                val_col = signal_col
+            else:
+                sig_df = fac_df
+                val_col = "factor_value"
+
             sig_mat = np.full((T, N), np.nan, dtype=np.float64)
-            sub = fac_df.filter(
+            sub = sig_df.filter(
                 pl.col("trade_date").is_in(list(valid_d)) & pl.col("asset_id").is_in(list(valid_a))
             )
             if sub.height > 0:
                 st = np.array([d_map[d] for d in sub["trade_date"].to_list()], dtype=np.int64)
                 sa = np.array([a_map[a] for a in sub["asset_id"].to_list()], dtype=np.int64)
-                sig_mat[st, sa] = sub["factor_value"].to_numpy().astype(np.float64, copy=False)
+                sig_mat[st, sa] = sub[val_col].to_numpy().astype(np.float64, copy=False)
 
             port_r = (
-                numba_fast_quantile_excess_returns(sig_mat, ret_mat, top_frac)
+                numba_fast_quantile_excess_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
                 if use_lo_excess
-                else numba_fast_quantile_ls_returns(sig_mat, ret_mat, top_frac)
+                else numba_fast_quantile_ls_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
             )
             sr = _ann_sharpe(port_r[:-1], ann_days=ann_days)
             sharpe_grid[i][j] = round(sr, 6)
@@ -273,6 +310,8 @@ def run_2d_parameter_ablation(
         plateau_survival_rate=survival_rate,
         cliff_ratio=cliff_ratio,
         returns_matrix=ret_matrix,
+        rebalance_freq=int(rebalance_freq),
+        signal_col=signal_col,
     )
 
 
@@ -284,6 +323,7 @@ def run_gate3_falsify(
     *,
     as_of_end: dt.date | None = None,
     signal_col: str = "factor_ortho",
+    rebalance_freq: int = 1,
     trial_ledger: TrialLedger | None = None,
     market_profile: MarketProfile | None = None,
     config: Gate3Config | None = None,
@@ -317,9 +357,14 @@ def run_gate3_falsify(
         net_r, cfg.block_size, cfg.n_permutations, cfg.seed + 1
     )
 
-    # 2. 2D Parameter Plateau / Cliff Ablation (if param_grid supplied)
+    # 2. 2D Parameter Plateau / Cliff Ablation aligned with execution rebalance_freq and signal_col
     ablation = run_2d_parameter_ablation(
-        view, factor, top_frac=cfg.top_frac, market_profile=market_profile
+        view,
+        factor,
+        top_frac=cfg.top_frac,
+        rebalance_freq=rebalance_freq,
+        signal_col=signal_col,
+        market_profile=market_profile,
     )
 
     # 3. Multi-trial matrix from TrialLedger + ablation grid + current factor
