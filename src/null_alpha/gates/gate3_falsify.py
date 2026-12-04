@@ -36,6 +36,11 @@ from null_alpha.stats.multiple_testing import (
     run_hansen_spa,
     stationary_bootstrap_sharpe_ci,
 )
+from null_alpha.stats.neutralize import (
+    STYLE_COLUMNS,
+    compute_pit_style_exposures,
+    neutralize_factor_panel,
+)
 
 __all__ = [
     "Ablation2DResult",
@@ -70,6 +75,8 @@ class Ablation2DResult:
     plateau_survival_rate: float
     cliff_ratio: float
     returns_matrix: np.ndarray  # shape (T, K)
+    rebalance_freq: int = 1
+    signal_col: str = "factor_ortho"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +89,8 @@ class Ablation2DResult:
             "plateau_survival_rate": self.plateau_survival_rate,
             "cliff_ratio": self.cliff_ratio,
             "n_grid_points": int(self.returns_matrix.shape[1]),
+            "rebalance_freq": int(self.rebalance_freq),
+            "signal_col": self.signal_col,
         }
 
 
@@ -89,6 +98,8 @@ def _build_aligned_signal_and_fwd_ret(
     panel: pl.DataFrame,
     factor_df: pl.DataFrame,
     signal_col: str,
+    *,
+    tradable_keys: pl.DataFrame | None = None,
 ) -> tuple[list[dt.date], list[str], np.ndarray, np.ndarray]:
     """Build dense (T, N) signal and next-day adjusted forward return matrices."""
     dates = panel["trade_date"].unique().sort().to_list()
@@ -106,11 +117,14 @@ def _build_aligned_signal_and_fwd_ret(
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
     )
+    if tradable_keys is not None:
+        fwd = fwd.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
 
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
-    ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
-    fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
-    ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
+    if fwd.height > 0:
+        ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
+        fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
+        ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
 
     sig_mat = np.full((T, N), np.nan, dtype=np.float64)
     valid_d = set(dates)
@@ -118,6 +132,8 @@ def _build_aligned_signal_and_fwd_ret(
     sub = factor_df.filter(
         pl.col("trade_date").is_in(list(valid_d)) & pl.col("asset_id").is_in(list(valid_a))
     )
+    if tradable_keys is not None:
+        sub = sub.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     if sub.height > 0:
         st = np.array([d_map[d] for d in sub["trade_date"].to_list()], dtype=np.int64)
         sa = np.array([a_map[a] for a in sub["asset_id"].to_list()], dtype=np.int64)
@@ -141,9 +157,17 @@ def run_2d_parameter_ablation(
     factor: FactorSpec,
     *,
     top_frac: float = 0.20,
+    rebalance_freq: int = 1,
+    signal_col: str = "factor_ortho",
     market_profile: MarketProfile | None = None,
 ) -> Ablation2DResult | None:
     """Evaluate 1D or 2D parameter grid via Numba kernel to detect plateau vs needle-cliff overfitting."""
+    if rebalance_freq < 1:
+        raise ValueError(f"rebalance_freq must be >= 1, got {rebalance_freq}")
+    if signal_col not in ("factor_raw", "factor_neutral", "factor_ortho"):
+        raise ValueError(
+            f"Unsupported signal_col {signal_col!r}; expected 'factor_raw', 'factor_neutral', or 'factor_ortho'"
+        )
     if not factor.param_grid:
         return None
     items = list(factor.param_grid.items())[:2]
@@ -159,17 +183,27 @@ def run_2d_parameter_ablation(
         is_1d = False
 
     panel = view.panel(with_adjusted_prices=True)
-    tradable_keys: pl.DataFrame | None = None
     if market_profile is not None:
         panel = panel.filter(market_profile.filter_universe_expr())
         tradable_keys = panel.filter(market_profile.filter_tradable_pit_expr()).select(
             ["trade_date", "asset_id"]
         )
+        style_cols = market_profile.style_columns
+        ind_col = market_profile.industry_col
         ann_days = market_profile.annualization_days
         use_lo_excess = market_profile.execution_rule.primary_perspective == "long_only_excess"
     else:
+        tradable_keys = panel.filter(~pl.col("is_suspended")).select(["trade_date", "asset_id"])
+        style_cols = STYLE_COLUMNS
+        ind_col = "industry_l1"
         ann_days = 252.0
         use_lo_excess = False
+
+    # Pre-compute PIT style exposures once outside the grid loop so factor_raw, factor_neutral,
+    # and factor_ortho all match Gate 1 / Gate 2 winsorization, z-scoring, and style-row joins.
+    style_df = compute_pit_style_exposures(panel).join(
+        tradable_keys, on=["trade_date", "asset_id"], how="inner"
+    )
 
     dates = panel["trade_date"].unique().sort().to_list()
     assets = panel["asset_id"].unique().sort().to_list()
@@ -179,22 +213,49 @@ def run_2d_parameter_ablation(
     valid_a = set(assets)
     T, N = len(dates), len(assets)
 
+    date_idx_df = pl.DataFrame(
+        {"trade_date": dates, "_d_idx": list(range(T))},
+        schema={"trade_date": pl.Date, "_d_idx": pl.Int64},
+    )
+    # Separate held-position valuation from rebalance selection eligibility:
+    # alive holdings earn 0.0 during suspended sessions and exit (NaN) only when no longer alive.
     fwd = (
-        panel.sort(["asset_id", "trade_date"])
+        panel.join(date_idx_df, on="trade_date", how="inner")
+        .sort(["asset_id", "trade_date"])
         .with_columns(
-            (pl.col("adj_close").shift(-1).over("asset_id") / pl.col("adj_close") - 1.0).alias(
-                "fwd_ret_1"
+            pl.col("_d_idx").shift(-1).over("asset_id").alias("_next_d_idx"),
+            pl.col("adj_close").shift(-1).over("asset_id").alias("_next_adj_close"),
+            pl.col("is_suspended").shift(-1).over("asset_id").fill_null(False).alias("_next_susp"),
+        )
+        .with_columns(
+            pl.when(pl.col("_next_d_idx") == (pl.col("_d_idx") + 1))
+            .then(
+                pl.when(pl.col("_next_susp"))
+                .then(0.0)
+                .when(
+                    pl.col("adj_close").is_finite()
+                    & (pl.col("adj_close") > 0.0)
+                    & pl.col("_next_adj_close").is_finite()
+                )
+                .then(pl.col("_next_adj_close") / pl.col("adj_close") - 1.0)
+                .otherwise(None)
             )
+            .otherwise(None)
+            .alias("fwd_ret_1")
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
     )
-    if tradable_keys is not None:
-        fwd = fwd.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
     if fwd.height > 0:
         ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
         fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
         ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
+
+    elig_mat = np.zeros((T, N), dtype=np.bool_)
+    if tradable_keys.height > 0:
+        et = np.array([d_map[d] for d in tradable_keys["trade_date"].to_list()], dtype=np.int64)
+        ea = np.array([a_map[a] for a in tradable_keys["asset_id"].to_list()], dtype=np.int64)
+        elig_mat[et, ea] = True
 
     n1, n2 = len(p1_vals), len(p2_vals)
     sharpe_grid = [[0.0 for _ in range(n2)] for _ in range(n1)]
@@ -203,22 +264,28 @@ def run_2d_parameter_ablation(
     for i, v1 in enumerate(p1_vals):
         for j, v2 in enumerate(p2_vals):
             override = {p1_name: v1} if is_1d else {p1_name: v1, p2_name: v2}
-            fac_df = evaluate_factor_panel(factor, view, params_override=override)
-            if tradable_keys is not None:
-                fac_df = fac_df.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
+            fac_df = evaluate_factor_panel(factor, view, params_override=override).join(
+                tradable_keys, on=["trade_date", "asset_id"], how="inner"
+            )
+            sig_df = neutralize_factor_panel(
+                fac_df, style_df, style_columns=style_cols, industry_col=ind_col
+            )
+
             sig_mat = np.full((T, N), np.nan, dtype=np.float64)
-            sub = fac_df.filter(
+            sub = sig_df.filter(
                 pl.col("trade_date").is_in(list(valid_d)) & pl.col("asset_id").is_in(list(valid_a))
             )
             if sub.height > 0:
                 st = np.array([d_map[d] for d in sub["trade_date"].to_list()], dtype=np.int64)
                 sa = np.array([a_map[a] for a in sub["asset_id"].to_list()], dtype=np.int64)
-                sig_mat[st, sa] = sub["factor_value"].to_numpy().astype(np.float64, copy=False)
+                sig_mat[st, sa] = sub[signal_col].to_numpy().astype(np.float64, copy=False)
 
             port_r = (
-                numba_fast_quantile_excess_returns(sig_mat, ret_mat, top_frac)
+                numba_fast_quantile_excess_returns(
+                    sig_mat, ret_mat, top_frac, rebalance_freq, elig_mat
+                )
                 if use_lo_excess
-                else numba_fast_quantile_ls_returns(sig_mat, ret_mat, top_frac)
+                else numba_fast_quantile_ls_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
             )
             sr = _ann_sharpe(port_r[:-1], ann_days=ann_days)
             sharpe_grid[i][j] = round(sr, 6)
@@ -273,6 +340,8 @@ def run_2d_parameter_ablation(
         plateau_survival_rate=survival_rate,
         cliff_ratio=cliff_ratio,
         returns_matrix=ret_matrix,
+        rebalance_freq=int(rebalance_freq),
+        signal_col=signal_col,
     )
 
 
@@ -284,6 +353,7 @@ def run_gate3_falsify(
     *,
     as_of_end: dt.date | None = None,
     signal_col: str = "factor_ortho",
+    rebalance_freq: int = 1,
     trial_ledger: TrialLedger | None = None,
     market_profile: MarketProfile | None = None,
     config: Gate3Config | None = None,
@@ -302,11 +372,16 @@ def run_gate3_falsify(
 
     view = PITPanelView(snapshot, as_of_date=end_date)
     panel = view.panel(with_adjusted_prices=True)
+    tradable_keys: pl.DataFrame | None = None
     if market_profile is not None:
         panel = panel.filter(market_profile.filter_universe_expr())
+    else:
+        tradable_keys = panel.filter(~pl.col("is_suspended")).select(["trade_date", "asset_id"])
 
     # 1. 1,000x Cross-sectional signal-return permutation + block sign-flip return permutation
-    _, _, sig_mat, ret_mat = _build_aligned_signal_and_fwd_ret(panel, normalized_panel, signal_col)
+    _, _, sig_mat, ret_mat = _build_aligned_signal_and_fwd_ret(
+        panel, normalized_panel, signal_col, tradable_keys=tradable_keys
+    )
     obs_cs_ic, cs_perm_pval, cs_perm_dist = numba_cs_permutation_test(
         sig_mat[:-1], ret_mat[:-1], cfg.n_permutations, cfg.seed
     )
@@ -317,9 +392,14 @@ def run_gate3_falsify(
         net_r, cfg.block_size, cfg.n_permutations, cfg.seed + 1
     )
 
-    # 2. 2D Parameter Plateau / Cliff Ablation (if param_grid supplied)
+    # 2. 2D Parameter Plateau / Cliff Ablation aligned with execution rebalance_freq and signal_col
     ablation = run_2d_parameter_ablation(
-        view, factor, top_frac=cfg.top_frac, market_profile=market_profile
+        view,
+        factor,
+        top_frac=cfg.top_frac,
+        rebalance_freq=rebalance_freq,
+        signal_col=signal_col,
+        market_profile=market_profile,
     )
 
     # 3. Multi-trial matrix from TrialLedger + ablation grid + current factor
