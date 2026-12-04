@@ -317,6 +317,7 @@ def numba_fast_quantile_excess_returns(
     fwd_ret_mat: np.ndarray,
     top_frac: float = 0.2,
     rebalance_freq: int = 1,
+    elig_mat: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast Numba top-quantile minus equal-weight universe excess daily return series."""
     T, N = signal_mat.shape
@@ -332,6 +333,8 @@ def numba_fast_quantile_excess_returns(
             all_cnt = 0
             all_sum = 0.0
             for j in range(N):
+                if elig_mat is not None and not elig_mat[t, j]:
+                    continue
                 r = fwd_ret_mat[t, j]
                 if not math.isnan(r):
                     all_sum += r
@@ -368,6 +371,8 @@ def numba_fast_quantile_excess_returns(
             cnt = 0
             all_cnt = 0
             for j in range(N):
+                if elig_mat is not None and not elig_mat[t, j]:
+                    continue
                 r = fwd_ret_mat[t, j]
                 if not math.isnan(r):
                     all_cnt += 1
@@ -380,7 +385,7 @@ def numba_fast_quantile_excess_returns(
             if all_cnt > 0:
                 inv_b = 1.0 / all_cnt
                 for j in range(N):
-                    if not math.isnan(fwd_ret_mat[t, j]):
+                    if (elig_mat is None or elig_mat[t, j]) and not math.isnan(fwd_ret_mat[t, j]):
                         w_bench[j] = inv_b
                 has_bench = True
 

@@ -213,21 +213,49 @@ def run_2d_parameter_ablation(
     valid_a = set(assets)
     T, N = len(dates), len(assets)
 
+    date_idx_df = pl.DataFrame(
+        {"trade_date": dates, "_d_idx": list(range(T))},
+        schema={"trade_date": pl.Date, "_d_idx": pl.Int64},
+    )
+    # Separate held-position valuation from rebalance selection eligibility:
+    # alive holdings earn 0.0 during suspended sessions and exit (NaN) only when no longer alive.
     fwd = (
-        panel.sort(["asset_id", "trade_date"])
+        panel.join(date_idx_df, on="trade_date", how="inner")
+        .sort(["asset_id", "trade_date"])
         .with_columns(
-            (pl.col("adj_close").shift(-1).over("asset_id") / pl.col("adj_close") - 1.0).alias(
-                "fwd_ret_1"
+            pl.col("_d_idx").shift(-1).over("asset_id").alias("_next_d_idx"),
+            pl.col("adj_close").shift(-1).over("asset_id").alias("_next_adj_close"),
+            pl.col("is_suspended").shift(-1).over("asset_id").fill_null(False).alias("_next_susp"),
+        )
+        .with_columns(
+            pl.when(pl.col("_next_d_idx") == (pl.col("_d_idx") + 1))
+            .then(
+                pl.when(pl.col("_next_susp"))
+                .then(0.0)
+                .when(
+                    pl.col("adj_close").is_finite()
+                    & (pl.col("adj_close") > 0.0)
+                    & pl.col("_next_adj_close").is_finite()
+                )
+                .then(pl.col("_next_adj_close") / pl.col("adj_close") - 1.0)
+                .otherwise(None)
             )
+            .otherwise(None)
+            .alias("fwd_ret_1")
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
-        .join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     )
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
     if fwd.height > 0:
         ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
         fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
         ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
+
+    elig_mat = np.zeros((T, N), dtype=np.bool_)
+    if tradable_keys.height > 0:
+        et = np.array([d_map[d] for d in tradable_keys["trade_date"].to_list()], dtype=np.int64)
+        ea = np.array([a_map[a] for a in tradable_keys["asset_id"].to_list()], dtype=np.int64)
+        elig_mat[et, ea] = True
 
     n1, n2 = len(p1_vals), len(p2_vals)
     sharpe_grid = [[0.0 for _ in range(n2)] for _ in range(n1)]
@@ -253,7 +281,9 @@ def run_2d_parameter_ablation(
                 sig_mat[st, sa] = sub[signal_col].to_numpy().astype(np.float64, copy=False)
 
             port_r = (
-                numba_fast_quantile_excess_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
+                numba_fast_quantile_excess_returns(
+                    sig_mat, ret_mat, top_frac, rebalance_freq, elig_mat
+                )
                 if use_lo_excess
                 else numba_fast_quantile_ls_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
             )

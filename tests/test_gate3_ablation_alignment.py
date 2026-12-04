@@ -171,3 +171,48 @@ def test_gate3_ablation_neutralizes_signal_col_and_records_rebalance_freq(tmp_pa
         run_2d_parameter_ablation(view, spec, rebalance_freq=0)
     with pytest.raises(ValueError, match="signal_col"):
         run_2d_parameter_ablation(view, spec, signal_col="invalid_col")
+
+
+def test_gate3_suspended_holdings_retain_weight_and_block_new_selection() -> None:
+    """Suspended holdings keep weight with 0.0 return and resume later; suspension still blocks new selection."""
+    T, N = 5, 11
+    sig = np.tile(np.arange(N, dtype=np.float64), (T, 1))
+    elig = np.ones((T, N), dtype=np.bool_)
+
+    # Asset 10 is suspended on day 0 -> must NOT be selected into top-2 or benchmark on rebalance day 0!
+    elig[0, 10] = False
+    sig[0, 10] = np.nan
+
+    # Day 0 selects from 10 eligible assets {0..9}: k=2 -> top-2 {8, 9}, bottom-2 {0, 1}, benchmark 1/10 each
+    rets = np.zeros((T, N), dtype=np.float64)
+    # Asset 10 has a huge return on day 0, which must NOT affect day-0 long or benchmark since it was ineligible
+    rets[0, 10] = 0.50
+
+    # Day 1 (mid-hold): held asset 9 is suspended (elig=False, ret=0.0); asset 8 earns 0.0 -> asset 9 keeps 0.5 weight!
+    elig[1, 9] = False
+    sig[1, 9] = np.nan
+    rets[1, 9] = 0.0
+
+    # Day 2 (mid-hold): asset 9 resumes and earns +10% (all others 0%) -> proves asset 9 kept its 0.5 long weight & 1/10 bench weight!
+    rets[2, 9] = 0.10
+
+    # Day 3 (mid-hold): asset 9 is delisted (NaN) -> exits cleanly; surviving held asset 8 earns +4% (all others 0%)
+    rets[3, 9] = np.nan
+    rets[3, 8] = 0.04
+
+    ex = numba_fast_quantile_excess_returns(sig, rets, 0.2, 4, elig)
+    ls = numba_fast_quantile_ls_returns(sig, rets, 0.2, 4)
+
+    # Day 0: asset 10 excluded from both long & benchmark -> both earn 0.0
+    assert np.isclose(ex[0], 0.0, atol=1e-12)
+    assert np.isclose(ls[0], 0.0, atol=1e-12)
+    # Day 1: suspended asset 9 earns 0.0 and retains weight
+    assert np.isclose(ex[1], 0.0, atol=1e-12)
+    assert np.isclose(ls[1], 0.0, atol=1e-12)
+    # Day 2: resumed asset 9 has 0.5 weight in long leg and 1/10 weight in benchmark!
+    assert np.isclose(ex[2], 0.5 * 0.10 - 0.10 * 0.10, atol=1e-12)
+    assert np.isclose(ls[2], 0.5 * 0.10, atol=1e-12)
+    # Day 3: delisted asset 9 (NaN) dropped; surviving long asset 8 (100% of remaining long) earns +4%,
+    # benchmark surviving 9 equal-weighted assets (each 1/9) earns 0.04 / 9
+    assert np.isclose(ex[3], 0.04 - (0.04 / 9.0), atol=1e-12)
+    assert np.isclose(ls[3], 0.04, atol=1e-12)
