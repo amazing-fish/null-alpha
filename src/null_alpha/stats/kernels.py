@@ -226,10 +226,13 @@ def numba_fast_quantile_ls_returns(
     w_long = np.zeros(N, dtype=np.float64)
     w_short = np.zeros(N, dtype=np.float64)
     has_pos = False
-    days_held = 0
 
     for t in range(T):
-        if (not has_pos) or (days_held >= step):
+        if (t % step) == 0:
+            for j in range(N):
+                w_long[j] = 0.0
+                w_short[j] = 0.0
+            has_pos = False
             cnt = 0
             for j in range(N):
                 s = signal_mat[t, j]
@@ -239,9 +242,6 @@ def numba_fast_quantile_ls_returns(
                     aidx[cnt] = j
                     cnt += 1
             if cnt >= 5:
-                for j in range(N):
-                    w_long[j] = 0.0
-                    w_short[j] = 0.0
                 k = max(1, int(cnt * top_frac))
                 order = np.argsort(vals[:cnt])
                 inv_k = 1.0 / k
@@ -249,7 +249,6 @@ def numba_fast_quantile_ls_returns(
                     w_short[aidx[order[i]]] = inv_k
                     w_long[aidx[order[cnt - 1 - i]]] = inv_k
                 has_pos = True
-                days_held = 0
 
         if not has_pos:
             ls_rets[t] = 0.0
@@ -273,8 +272,10 @@ def numba_fast_quantile_ls_returns(
 
         if l_wsum <= 1e-12 or s_wsum <= 1e-12:
             ls_rets[t] = 0.0
+            for j in range(N):
+                w_long[j] = 0.0
+                w_short[j] = 0.0
             has_pos = False
-            days_held = 0
             continue
 
         ls_rets[t] = (l_rsum / l_wsum) - (s_rsum / s_wsum)
@@ -301,10 +302,11 @@ def numba_fast_quantile_ls_returns(
             for j in range(N):
                 w_long[j] /= new_l_sum
                 w_short[j] /= new_s_sum
-            days_held += 1
         else:
+            for j in range(N):
+                w_long[j] = 0.0
+                w_short[j] = 0.0
             has_pos = False
-            days_held = 0
 
     return ls_rets
 
@@ -351,77 +353,122 @@ def numba_fast_quantile_excess_returns(
         return ex_rets
 
     w_long = np.zeros(N, dtype=np.float64)
+    w_bench = np.zeros(N, dtype=np.float64)
     has_pos = False
-    days_held = 0
+    has_bench = False
 
     for t in range(T):
-        all_cnt = 0
-        all_sum = 0.0
-        for j in range(N):
-            r = fwd_ret_mat[t, j]
-            if not math.isnan(r):
-                all_sum += r
-                all_cnt += 1
+        if (t % step) == 0:
+            for j in range(N):
+                w_long[j] = 0.0
+                w_bench[j] = 0.0
+            has_pos = False
+            has_bench = False
 
-        if (not has_pos) or (days_held >= step):
             cnt = 0
+            all_cnt = 0
             for j in range(N):
                 r = fwd_ret_mat[t, j]
-                s = signal_mat[t, j]
-                if not math.isnan(r) and not math.isnan(s):
-                    vals[cnt] = s
-                    aidx[cnt] = j
-                    cnt += 1
-            if cnt >= 5:
+                if not math.isnan(r):
+                    all_cnt += 1
+                    s = signal_mat[t, j]
+                    if not math.isnan(s):
+                        vals[cnt] = s
+                        aidx[cnt] = j
+                        cnt += 1
+
+            if all_cnt > 0:
+                inv_b = 1.0 / all_cnt
                 for j in range(N):
-                    w_long[j] = 0.0
+                    if not math.isnan(fwd_ret_mat[t, j]):
+                        w_bench[j] = inv_b
+                has_bench = True
+
+            if cnt >= 5:
                 k = max(1, int(cnt * top_frac))
                 order = np.argsort(vals[:cnt])
                 inv_k = 1.0 / k
                 for i in range(k):
                     w_long[aidx[order[cnt - 1 - i]]] = inv_k
                 has_pos = True
-                days_held = 0
 
-        if (not has_pos) or all_cnt == 0:
-            ex_rets[t] = 0.0
-            continue
+        # Evaluate & drift benchmark holdings on the same rebalance schedule as Gate 2
+        bench_valid = False
+        bench_ret = 0.0
+        if has_bench:
+            b_wsum = 0.0
+            b_rsum = 0.0
+            for j in range(N):
+                r = fwd_ret_mat[t, j]
+                wb = w_bench[j]
+                if not math.isnan(r) and wb > 0.0:
+                    b_wsum += wb
+                    b_rsum += wb * r
+            if b_wsum > 1e-12:
+                bench_ret = b_rsum / b_wsum
+                bench_valid = True
+                new_b_sum = 0.0
+                for j in range(N):
+                    r = fwd_ret_mat[t, j]
+                    if not math.isnan(r) and w_bench[j] > 0.0:
+                        gross = 1.0 + r
+                        gross = max(gross, 0.0)
+                        w_bench[j] = w_bench[j] * gross
+                        new_b_sum += w_bench[j]
+                    else:
+                        w_bench[j] = 0.0
+                if new_b_sum > 1e-12:
+                    for j in range(N):
+                        w_bench[j] /= new_b_sum
+                else:
+                    for j in range(N):
+                        w_bench[j] = 0.0
+                    has_bench = False
+            else:
+                for j in range(N):
+                    w_bench[j] = 0.0
+                has_bench = False
 
-        l_wsum = 0.0
-        l_rsum = 0.0
-        for j in range(N):
-            r = fwd_ret_mat[t, j]
-            if not math.isnan(r):
+        # Evaluate & drift long-leg holdings
+        long_valid = False
+        long_ret = 0.0
+        if has_pos:
+            l_wsum = 0.0
+            l_rsum = 0.0
+            for j in range(N):
+                r = fwd_ret_mat[t, j]
                 wl = w_long[j]
-                if wl > 0.0:
+                if not math.isnan(r) and wl > 0.0:
                     l_wsum += wl
                     l_rsum += wl * r
-
-        if l_wsum <= 1e-12:
-            ex_rets[t] = 0.0
-            has_pos = False
-            days_held = 0
-            continue
-
-        ex_rets[t] = (l_rsum / l_wsum) - (all_sum / all_cnt)
-
-        new_l_sum = 0.0
-        for j in range(N):
-            r = fwd_ret_mat[t, j]
-            if not math.isnan(r) and w_long[j] > 0.0:
-                gross = 1.0 + r
-                gross = max(gross, 0.0)
-                w_long[j] = w_long[j] * gross
-                new_l_sum += w_long[j]
+            if l_wsum > 1e-12:
+                long_ret = l_rsum / l_wsum
+                long_valid = True
+                new_l_sum = 0.0
+                for j in range(N):
+                    r = fwd_ret_mat[t, j]
+                    if not math.isnan(r) and w_long[j] > 0.0:
+                        gross = 1.0 + r
+                        gross = max(gross, 0.0)
+                        w_long[j] = w_long[j] * gross
+                        new_l_sum += w_long[j]
+                    else:
+                        w_long[j] = 0.0
+                if new_l_sum > 1e-12:
+                    for j in range(N):
+                        w_long[j] /= new_l_sum
+                else:
+                    for j in range(N):
+                        w_long[j] = 0.0
+                    has_pos = False
             else:
-                w_long[j] = 0.0
+                for j in range(N):
+                    w_long[j] = 0.0
+                has_pos = False
 
-        if new_l_sum > 1e-12:
-            for j in range(N):
-                w_long[j] /= new_l_sum
-            days_held += 1
+        if long_valid and bench_valid:
+            ex_rets[t] = long_ret - bench_ret
         else:
-            has_pos = False
-            days_held = 0
+            ex_rets[t] = 0.0
 
     return ex_rets

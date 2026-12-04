@@ -98,6 +98,8 @@ def _build_aligned_signal_and_fwd_ret(
     panel: pl.DataFrame,
     factor_df: pl.DataFrame,
     signal_col: str,
+    *,
+    tradable_keys: pl.DataFrame | None = None,
 ) -> tuple[list[dt.date], list[str], np.ndarray, np.ndarray]:
     """Build dense (T, N) signal and next-day adjusted forward return matrices."""
     dates = panel["trade_date"].unique().sort().to_list()
@@ -115,11 +117,14 @@ def _build_aligned_signal_and_fwd_ret(
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
     )
+    if tradable_keys is not None:
+        fwd = fwd.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
 
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
-    ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
-    fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
-    ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
+    if fwd.height > 0:
+        ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
+        fa = np.array([a_map[a] for a in fwd["asset_id"].to_list()], dtype=np.int64)
+        ret_mat[ft, fa] = fwd["fwd_ret_1"].to_numpy().astype(np.float64, copy=False)
 
     sig_mat = np.full((T, N), np.nan, dtype=np.float64)
     valid_d = set(dates)
@@ -127,6 +132,8 @@ def _build_aligned_signal_and_fwd_ret(
     sub = factor_df.filter(
         pl.col("trade_date").is_in(list(valid_d)) & pl.col("asset_id").is_in(list(valid_a))
     )
+    if tradable_keys is not None:
+        sub = sub.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     if sub.height > 0:
         st = np.array([d_map[d] for d in sub["trade_date"].to_list()], dtype=np.int64)
         sa = np.array([a_map[a] for a in sub["asset_id"].to_list()], dtype=np.int64)
@@ -176,7 +183,6 @@ def run_2d_parameter_ablation(
         is_1d = False
 
     panel = view.panel(with_adjusted_prices=True)
-    tradable_keys: pl.DataFrame | None = None
     if market_profile is not None:
         panel = panel.filter(market_profile.filter_universe_expr())
         tradable_keys = panel.filter(market_profile.filter_tradable_pit_expr()).select(
@@ -187,17 +193,17 @@ def run_2d_parameter_ablation(
         ann_days = market_profile.annualization_days
         use_lo_excess = market_profile.execution_rule.primary_perspective == "long_only_excess"
     else:
+        tradable_keys = panel.filter(~pl.col("is_suspended")).select(["trade_date", "asset_id"])
         style_cols = STYLE_COLUMNS
         ind_col = "industry_l1"
         ann_days = 252.0
         use_lo_excess = False
 
-    # Pre-compute PIT style exposures once outside the grid loop when neutralizing variants
-    style_df: pl.DataFrame | None = None
-    if signal_col in ("factor_neutral", "factor_ortho"):
-        style_df = compute_pit_style_exposures(panel)
-        if tradable_keys is not None:
-            style_df = style_df.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
+    # Pre-compute PIT style exposures once outside the grid loop so factor_raw, factor_neutral,
+    # and factor_ortho all match Gate 1 / Gate 2 winsorization, z-scoring, and style-row joins.
+    style_df = compute_pit_style_exposures(panel).join(
+        tradable_keys, on=["trade_date", "asset_id"], how="inner"
+    )
 
     dates = panel["trade_date"].unique().sort().to_list()
     assets = panel["asset_id"].unique().sort().to_list()
@@ -215,9 +221,8 @@ def run_2d_parameter_ablation(
             )
         )
         .select(["trade_date", "asset_id", "fwd_ret_1"])
+        .join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     )
-    if tradable_keys is not None:
-        fwd = fwd.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
     ret_mat = np.full((T, N), np.nan, dtype=np.float64)
     if fwd.height > 0:
         ft = np.array([d_map[d] for d in fwd["trade_date"].to_list()], dtype=np.int64)
@@ -231,17 +236,12 @@ def run_2d_parameter_ablation(
     for i, v1 in enumerate(p1_vals):
         for j, v2 in enumerate(p2_vals):
             override = {p1_name: v1} if is_1d else {p1_name: v1, p2_name: v2}
-            fac_df = evaluate_factor_panel(factor, view, params_override=override)
-            if tradable_keys is not None:
-                fac_df = fac_df.join(tradable_keys, on=["trade_date", "asset_id"], how="inner")
-            if style_df is not None:
-                sig_df = neutralize_factor_panel(
-                    fac_df, style_df, style_columns=style_cols, industry_col=ind_col
-                )
-                val_col = signal_col
-            else:
-                sig_df = fac_df
-                val_col = "factor_value"
+            fac_df = evaluate_factor_panel(factor, view, params_override=override).join(
+                tradable_keys, on=["trade_date", "asset_id"], how="inner"
+            )
+            sig_df = neutralize_factor_panel(
+                fac_df, style_df, style_columns=style_cols, industry_col=ind_col
+            )
 
             sig_mat = np.full((T, N), np.nan, dtype=np.float64)
             sub = sig_df.filter(
@@ -250,7 +250,7 @@ def run_2d_parameter_ablation(
             if sub.height > 0:
                 st = np.array([d_map[d] for d in sub["trade_date"].to_list()], dtype=np.int64)
                 sa = np.array([a_map[a] for a in sub["asset_id"].to_list()], dtype=np.int64)
-                sig_mat[st, sa] = sub[val_col].to_numpy().astype(np.float64, copy=False)
+                sig_mat[st, sa] = sub[signal_col].to_numpy().astype(np.float64, copy=False)
 
             port_r = (
                 numba_fast_quantile_excess_returns(sig_mat, ret_mat, top_frac, rebalance_freq)
@@ -342,11 +342,16 @@ def run_gate3_falsify(
 
     view = PITPanelView(snapshot, as_of_date=end_date)
     panel = view.panel(with_adjusted_prices=True)
+    tradable_keys: pl.DataFrame | None = None
     if market_profile is not None:
         panel = panel.filter(market_profile.filter_universe_expr())
+    else:
+        tradable_keys = panel.filter(~pl.col("is_suspended")).select(["trade_date", "asset_id"])
 
     # 1. 1,000x Cross-sectional signal-return permutation + block sign-flip return permutation
-    _, _, sig_mat, ret_mat = _build_aligned_signal_and_fwd_ret(panel, normalized_panel, signal_col)
+    _, _, sig_mat, ret_mat = _build_aligned_signal_and_fwd_ret(
+        panel, normalized_panel, signal_col, tradable_keys=tradable_keys
+    )
     obs_cs_ic, cs_perm_pval, cs_perm_dist = numba_cs_permutation_test(
         sig_mat[:-1], ret_mat[:-1], cfg.n_permutations, cfg.seed
     )

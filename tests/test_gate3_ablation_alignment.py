@@ -19,17 +19,18 @@ from null_alpha.stats.kernels import (
 
 
 def test_numba_fast_quantile_kernels_honor_rebalance_freq() -> None:
-    """Verify rebalance_freq > 1 holds initial quantile picks with exact weight drift between rebalances."""
-    # 6 days, 10 assets; day 0 picks top-2 = assets {8, 9} and bottom-2 = {0, 1}.
-    # Days 1..3 flip the signal completely, so daily rebalance would flip holdings while rebalance_freq=4 holds {8, 9}.
+    """Verify rebalance_freq > 1 holds drifted quantile & benchmark weights and switches quantiles on scheduled day 4."""
+    # 6 days, 10 assets; day 0 picks top-2 = {8, 9} and bottom-2 = {0, 1}.
+    # Days 1..3 invert the signal (non-rebalance days: hold drifted {8, 9} / {0, 1}).
+    # Day 4 (scheduled rebalance) selects NEW quantiles: top-2 = {0, 1} and bottom-2 = {8, 9}.
     T, N = 6, 10
     sig = np.zeros((T, N), dtype=np.float64)
     sig[0] = np.arange(N, dtype=np.float64)
     sig[1:4] = -np.arange(N, dtype=np.float64)  # inverted signal on non-rebalance days
-    sig[4:] = np.arange(N, dtype=np.float64)
+    sig[4:] = -np.arange(N, dtype=np.float64)  # new quantiles on scheduled rebalance day 4
 
     rets = np.zeros((T, N), dtype=np.float64)
-    # Assets 8 and 9 earn +10% on day 0 and +5% on day 1; asset 9 earns +15% on day 0 so weights drift!
+    # Assets 8 and 9 earn +5% and +15% on day 0 (so weights drift!) and +2% / +8% on day 1
     rets[0, 8] = 0.05
     rets[0, 9] = 0.15
     rets[1, 8] = 0.02
@@ -39,28 +40,76 @@ def test_numba_fast_quantile_kernels_honor_rebalance_freq() -> None:
     rets[0, 1] = -0.05
     rets[1, 0] = -0.02
     rets[1, 1] = -0.02
+    # Day 4 nonzero returns: newly selected top-2 {0, 1} earn +6% / +4%, bottom-2 {8, 9} earn -3% / -1%
+    rets[4, 0] = 0.06
+    rets[4, 1] = 0.04
+    rets[4, 8] = -0.03
+    rets[4, 9] = -0.01
 
     ex_daily = numba_fast_quantile_excess_returns(sig, rets, 0.2, 1)
     ex_hold = numba_fast_quantile_excess_returns(sig, rets, 0.2, 4)
 
-    # Day 0 identical (both pick {8, 9} equal-weighted)
+    # Day 0 identical (both pick {8, 9} equal-weighted vs equal-weight universe)
     assert np.isclose(ex_daily[0], ex_hold[0], atol=1e-12)
-    # Day 1: daily flips to {0, 1} (negative), whereas hold keeps drifted {8, 9} (positive)!
+
+    # Day 1: daily flips to {0, 1} (negative), whereas hold keeps drifted {8, 9} vs drifted equal-weight benchmark!
     w8 = 0.5 * 1.05 / (0.5 * 1.05 + 0.5 * 1.15)
     w9 = 0.5 * 1.15 / (0.5 * 1.05 + 0.5 * 1.15)
     expected_long_d1 = w8 * 0.02 + w9 * 0.08
-    expected_bench_d1 = float(np.mean(rets[1]))
+    wb_raw = (1.0 + rets[0]) / N
+    wb_d1 = wb_raw / float(np.sum(wb_raw))
+    expected_bench_d1 = float(np.dot(wb_d1, rets[1]))
     assert np.isclose(ex_hold[1], expected_long_d1 - expected_bench_d1, atol=1e-12)
     assert ex_hold[1] > 0.0
     assert ex_daily[1] < 0.0
 
-    # Long-short kernel also respects rebalance_freq and weight drift
+    # Day 4 (scheduled rebalance): both kernels switch to new top-2 {0, 1} and reset benchmark to equal weights
+    expected_ex_d4 = 0.5 * (0.06 + 0.04) - float(np.mean(rets[4]))
+    assert np.isclose(ex_hold[4], expected_ex_d4, atol=1e-12)
+    assert np.isclose(ex_daily[4], expected_ex_d4, atol=1e-12)
+
+    # Long-short kernel respects rebalance_freq, day-1 drift, and day-4 quantile switch
     ls_daily = numba_fast_quantile_ls_returns(sig, rets, 0.2, 1)
     ls_hold = numba_fast_quantile_ls_returns(sig, rets, 0.2, 4)
     assert np.isclose(ls_daily[0], ls_hold[0], atol=1e-12)
     assert np.isclose(ls_hold[1], expected_long_d1 - (-0.02), atol=1e-12)
     assert ls_hold[1] > 0.0
     assert ls_daily[1] < 0.0
+    expected_ls_d4 = 0.5 * (0.06 + 0.04) - 0.5 * (-0.03 - 0.01)
+    assert np.isclose(ls_hold[4], expected_ls_d4, atol=1e-12)
+    assert np.isclose(ls_daily[4], expected_ls_d4, atol=1e-12)
+
+
+def test_numba_kernels_follow_absolute_schedule_and_drifting_benchmark() -> None:
+    """Verify absolute grid (t % step == 0), flat on sparse scheduled sessions, and drifting benchmark."""
+    T, N = 10, 10
+    sig = np.tile(np.arange(N, dtype=np.float64), (T, 1))
+    # Leading two rows missing signals: scheduled t=0 has <5 valid pairs -> stays flat through t=0..3, enters at t=4
+    sig[0:2, :] = np.nan
+    # Scheduled t=8 has only 4 valid pairs (<5) -> must go flat on t=8 and t=9 (not hold stale t=4 weights)
+    sig[8, 4:] = np.nan
+
+    rets = np.full((T, N), 0.01, dtype=np.float64)
+    rets[:, 8:10] = 0.05
+    rets[:, 0:2] = -0.02
+
+    ls_hold = numba_fast_quantile_ls_returns(sig, rets, 0.2, 4)
+    ex_hold = numba_fast_quantile_excess_returns(sig, rets, 0.2, 4)
+    assert np.allclose(ls_hold[:4], 0.0)
+    assert np.allclose(ex_hold[:4], 0.0)
+    assert ls_hold[4] > 0.0 and ex_hold[4] > 0.0
+    assert np.allclose(ls_hold[8:], 0.0)
+    assert np.allclose(ex_hold[8:], 0.0)
+
+    # Drifting equal-weight benchmark check: asset 0 returns +100% on days 0 & 1, others 0%
+    sig2 = np.tile(np.arange(N, dtype=np.float64), (4, 1))
+    rets2 = np.zeros((4, N), dtype=np.float64)
+    rets2[0, 0] = 1.0
+    rets2[1, 0] = 1.0
+    # Top-2 are {8, 9} (0% return); benchmark drifts from 1/10 on day 0 to 2/11 on day 1
+    ex_drift = numba_fast_quantile_excess_returns(sig2, rets2, 0.2, 4)
+    assert np.isclose(ex_drift[0], -0.1, atol=1e-12)
+    assert np.isclose(ex_drift[1], -(2.0 / 11.0), atol=1e-12)
 
 
 def test_gate3_ablation_neutralizes_signal_col_and_records_rebalance_freq(tmp_path: Path) -> None:
@@ -102,7 +151,14 @@ def test_gate3_ablation_neutralizes_signal_col_and_records_rebalance_freq(tmp_pa
         signal_col="factor_raw",
         market_profile=mp,
     )
-    assert res_ortho is not None and res_raw is not None
+    res_noprofile = run_2d_parameter_ablation(
+        view,
+        spec,
+        rebalance_freq=5,
+        signal_col="factor_raw",
+        market_profile=None,
+    )
+    assert res_ortho is not None and res_raw is not None and res_noprofile is not None
     assert res_ortho.rebalance_freq == 5
     assert res_ortho.signal_col == "factor_ortho"
     d = res_ortho.to_dict()
